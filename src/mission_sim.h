@@ -1,0 +1,751 @@
+#pragma once
+#include <Arduino.h>
+#include <math.h>
+#include <string.h>
+#include <stdlib.h>
+#include <stdarg.h>
+#include "d200_types.h"
+
+// ============================================================
+//  mission_sim.h
+//  Krokový simulátor mise hašení svíček – VŠE SE POČÍTÁ NA ESP32.
+//  PC (sim_viz.py) jen zobrazuje stav a posílá příkazy "SIM ...".
+//
+//  Souřadnice hřiště (svět):  X doprava 0..2400 mm, Y nahoru 0..3500 mm
+//  Úhel robota (heading):     kompasový, 0° = +Y, kladný = DOPRAVA (jako gyro na RBCX)
+//  Souřadnice robota:         X doprava, Y dopředu (stejně jako LidarPoint)
+//
+//  Stěny a nájezdová šipka:
+//    - TARGET_SOLO   (0): volná svíčka bez stěn
+//    - TARGET_WALL   (1): 1 rovná deska 300 mm (150 mm za svíčkou)
+//    - TARGET_CORNER (2): L-roh ze 2 kolmých desek 300 mm (150 mm od obou stěn)
+//    - Nájezdový bod (waypoint): konec šipky 380 mm od svíčky v otevřeném směru
+//    - Hašicí bod (v kruhu 400 mm): 200 mm od svíčky po šipce dovnitř
+// ============================================================
+
+namespace Sim {
+
+constexpr float FIELD_W_MM        = 2400.0f;
+constexpr float FIELD_H_MM        = 3500.0f;
+constexpr float WAYPOINT_DIST_MM  = 380.0f;   // začátek nájezdové šipky (okraj kruhu)
+constexpr float EXTINGUISH_DIST_MM = 200.0f;  // dojezd dovnitř kruhu k svíčce (20 cm)
+constexpr float BACKOFF_MM        = 200.0f;   // couvnutí po hašení (zpět na okraj kruhu)
+constexpr float WALL_LEN_MM       = 300.0f;   // šířka soutěžní desky
+constexpr float WALL_OFFSET_MM    = 150.0f;   // vzdálenost svíčky od stěny
+constexpr float ROBOT_RADIUS_MM   = 110.0f;
+constexpr float START_EDGE_MM     = 150.0f;
+constexpr float CANDLE_CLEAR_MM   = 165.0f;   // min. odstup trasy od svíčky
+constexpr float WALL_CLEAR_MM     = 145.0f;   // min. odstup trasy od stěny
+constexpr float TURN_SPEED_PCT    = 20.0f;
+constexpr float DRIVE_SPEED_PCT   = 40.0f;
+constexpr float APPROACH_SPEED_PCT = 25.0f;
+constexpr uint32_t EXTINGUISH_MS  = 2500;
+constexpr int   MAX_CANDLES       = 4;
+constexpr int   MAX_WALLS         = 8;
+
+enum class Mode : uint8_t { MANUAL = 0, LIDAR = 1 };
+
+enum class State : uint8_t {
+    READY = 0,          // vyber nejbližší svíčku (+ případný objízdný bod VIA)
+    TURN_TO_VIA,        // otoč se k objízdnému bodu kolem stěny/svíčky
+    DRIVE_TO_VIA,       // dojeď k objízdnému bodu
+    TURN_TO_WP,         // otoč se k nájezdovému bodu (konec šipky 38 cm)
+    DRIVE_TO_WP,        // dojeď na nájezdový bod
+    TURN_TO_CANDLE,     // natoč se po šipce přímo na svíčku
+    APPROACH_CANDLE,    // dojeď po šipce dovnitř kruhu (na 20 cm od svíčky)
+    EXTINGUISH,         // hašení (větrák + kývání)
+    BACK_OFF,           // couvni o 20 cm zpět
+    DONE
+};
+
+struct Pose { float x, y, h; };
+
+struct WorldCandle {
+    int   id;
+    float x, y;          // střed svíčky
+    float wpx, wpy;      // nájezdový bod (380 mm od svíčky)
+    float wallDeg;       // otevřený směr nájezdu (0° = +Y, + = doprava)
+    int   type;          // TargetType (SOLO / WALL / CORNER)
+    bool  fixedWp;       // true = waypoint pevně dán stěnami
+    bool  extinguished;
+};
+
+struct WorldWall {
+    int   candleId;      // ID svíčky, ke které stěna patří (0 = obecná)
+    float x1, y1, x2, y2;
+};
+
+// ---------- Geometrické pomocníky ----------
+inline float norm360(float a) {
+    a = fmodf(a, 360.0f);
+    if (a < 0.0f) a += 360.0f;
+    return a;
+}
+inline float angleDiff(float target, float current) {   // (-180, 180], + = doprava
+    float d = fmodf(target - current, 360.0f);
+    if (d > 180.0f) d -= 360.0f;
+    if (d <= -180.0f) d += 360.0f;
+    return d;
+}
+inline float bearingDeg(float fromX, float fromY, float toX, float toY) {
+    return norm360(atan2f(toX - fromX, toY - fromY) * 180.0f / (float)M_PI);
+}
+inline void robotToWorld(const Pose& p, float rx, float ry, float& wx, float& wy) {
+    float h = p.h * (float)M_PI / 180.0f;
+    float c = cosf(h), s = sinf(h);
+    wx = p.x + rx * c + ry * s;
+    wy = p.y - rx * s + ry * c;
+}
+inline float pointSegDist(float px, float py, float ax, float ay, float bx, float by) {
+    float dx = bx - ax, dy = by - ay;
+    float l2 = dx * dx + dy * dy;
+    float t = (l2 > 1e-6f) ? ((px - ax) * dx + (py - ay) * dy) / l2 : 0.0f;
+    if (t < 0.0f) t = 0.0f;
+    if (t > 1.0f) t = 1.0f;
+    return hypotf(px - (ax + t * dx), py - (ay + t * dy));
+}
+inline float cross2(float ax, float ay, float bx, float by) { return ax * by - ay * bx; }
+inline float segSegDist(float a1x, float a1y, float a2x, float a2y,
+                        float b1x, float b1y, float b2x, float b2y) {
+    float d1 = cross2(a2x - a1x, a2y - a1y, b1x - a1x, b1y - a1y);
+    float d2 = cross2(a2x - a1x, a2y - a1y, b2x - a1x, b2y - a1y);
+    float d3 = cross2(b2x - b1x, b2y - b1y, a1x - b1x, a1y - b1y);
+    float d4 = cross2(b2x - b1x, b2y - b1y, a2x - b1x, a2y - b1y);
+    if (((d1 > 0) != (d2 > 0)) && ((d3 > 0) != (d4 > 0))) return 0.0f;
+    float m = pointSegDist(a1x, a1y, b1x, b1y, b2x, b2y);
+    m = fminf(m, pointSegDist(a2x, a2y, b1x, b1y, b2x, b2y));
+    m = fminf(m, pointSegDist(b1x, b1y, a1x, a1y, a2x, a2y));
+    m = fminf(m, pointSegDist(b2x, b2y, a1x, a1y, a2x, a2y));
+    return m;
+}
+inline const char* typeName(int t) {
+    switch (t) {
+        case TARGET_WALL:   return "u stěny";
+        case TARGET_CORNER: return "v rohu";
+        default:            return "volná";
+    }
+}
+
+// ============================================================
+class MissionSim {
+public:
+    void begin() {
+        _mode = Mode::MANUAL;
+        loadDemoCandles();
+        place(FIELD_W_MM * 0.5f, 0.0f);
+        logf("Simulátor připraven (MANUÁL, 4 svíčky se stěnami). Klikni DALŠÍ KROK.");
+    }
+
+    // ---------- Data z LiDARu (souřadnice robota) ----------
+    void setLiveTargets(const TargetDetail* t, int n, float fps, uint32_t scans) {
+        _liveCount = (n < MAX_CANDLES) ? n : MAX_CANDLES;
+        for (int i = 0; i < _liveCount; i++) _live[i] = t[i];
+        _lidarFps = fps;
+        _lidarScans = scans;
+    }
+
+    // ---------- Příkazy z PC ----------
+    bool handleLine(char* line) {
+        if (strncmp(line, "SIM ", 4) != 0) return false;
+        char* tok[6] = {nullptr};
+        int n = 0;
+        char* save = nullptr;
+        for (char* p = strtok_r(line + 4, " ", &save); p && n < 6; p = strtok_r(nullptr, " ", &save)) {
+            tok[n++] = p;
+        }
+        if (n == 0) return false;
+        const char* c = tok[0];
+        bool resetMap = false;
+
+        if      (!strcmp(c, "STEP"))   step();
+        else if (!strcmp(c, "RESET"))  { resetMission(); logf("Mise resetována na startovní pozici."); }
+        else if (!strcmp(c, "MODE") && n >= 2) setMode(!strcmp(tok[1], "LIDAR") ? Mode::LIDAR : Mode::MANUAL);
+        else if (!strcmp(c, "SNAP"))   snapshot();
+        else if (!strcmp(c, "PLACE") && n >= 3) place(atof(tok[1]), atof(tok[2]));
+        else if (!strcmp(c, "ROT") && n >= 2)   rotateStart(atof(tok[1]));
+        else if (!strcmp(c, "AIM"))    aimStart();
+        else if (!strcmp(c, "ADD") && n >= 3) {
+            int t = (n >= 4) ? atoi(tok[3]) : TARGET_SOLO;
+            float deg = (n >= 5) ? atof(tok[4]) : 180.0f;
+            addCandle(atof(tok[1]), atof(tok[2]), t, deg);
+        }
+        else if (!strcmp(c, "TYPE") && n >= 3)  cycleCandleType(atof(tok[1]), atof(tok[2]));
+        else if (!strcmp(c, "WROT") && n >= 4)  rotateCandleWall(atof(tok[1]), atof(tok[2]), atof(tok[3]));
+        else if (!strcmp(c, "DEL") && n >= 3)   removeNearest(atof(tok[1]), atof(tok[2]));
+        else if (!strcmp(c, "CLEAR"))  { _candleCount = 0; _wallCount = 0; resetMission(); logf("Mapa svíček vymazána."); }
+        else if (!strcmp(c, "DEMO"))   { loadDemoCandles(); resetMission(); logf("Načteny 4 demo svíčky se stěnami."); }
+        else if (!strcmp(c, "RESETMAP")) { resetMap = true; logf("Statická mapa LiDARu resetována."); }
+        else if (!strcmp(c, "PING"))   { /* vynutí odeslání stavu */ }
+        else logf("Neznámý příkaz: %s", c);
+
+        _dirty = true;
+        return resetMap;
+    }
+
+    void sendIfNeeded(Stream& out) {
+        uint32_t now = millis();
+        if (!_dirty && now - _lastSendMs < 200) return;
+        _dirty = false;
+        _lastSendMs = now;
+        sendState(out);
+    }
+
+    void flushLogs(Stream& out) {
+        for (int i = 0; i < _logCount; i++) {
+            out.print(F("{\"log\":\""));
+            out.print(_logs[i]);
+            out.println(F("\"}"));
+        }
+        _logCount = 0;
+    }
+
+private:
+    Mode  _mode = Mode::MANUAL;
+    State _state = State::READY;
+    Pose  _pose {1200.0f, START_EDGE_MM, 0.0f};
+    Pose  _start {1200.0f, START_EDGE_MM, 0.0f};
+
+    WorldCandle _candles[MAX_CANDLES];
+    int _candleCount = 0;
+    WorldWall _walls[MAX_WALLS];
+    int _wallCount = 0;
+    bool _wallsFromLidar = false;
+
+    TargetDetail _live[MAX_CANDLES];
+    int _liveCount = 0;
+    float _lidarFps = 0.0f;
+    uint32_t _lidarScans = 0;
+
+    int _target = -1;
+    bool _hasVia = false;
+    float _viaX = 0.0f, _viaY = 0.0f;
+
+    uint16_t _cmdId = 0;
+    int _stepNo = 0;
+    char _lastCmd[48] = "-";
+
+    char _logs[10][200];
+    int _logCount = 0;
+
+    bool _dirty = true;
+    uint32_t _lastSendMs = 0;
+
+    void logf(const char* fmt, ...) {
+        if (_logCount >= 10) return;
+        va_list ap;
+        va_start(ap, fmt);
+        vsnprintf(_logs[_logCount], sizeof(_logs[0]), fmt, ap);
+        va_end(ap);
+        for (char* p = _logs[_logCount]; *p; p++) if (*p == '"' || *p == '\\') *p = '\'';
+        _logCount++;
+    }
+
+    // ---------- Generování stěn a waypointu ze svíček (pro MANUÁL) ----------
+    void rebuildManualWalls() {
+        if (_wallsFromLidar) return;
+        _wallCount = 0;
+        for (int i = 0; i < _candleCount; i++) {
+            WorldCandle& c = _candles[i];
+            float rad = c.wallDeg * (float)M_PI / 180.0f;
+            float ux = sinf(rad), uy = cosf(rad);        // otevřený směr ven
+            float tx = cosf(rad), ty = -sinf(rad);       // kolmo doprava
+
+            if (c.type == TARGET_WALL) {
+                c.fixedWp = true;
+                c.wpx = c.x + ux * WAYPOINT_DIST_MM;
+                c.wpy = c.y + uy * WAYPOINT_DIST_MM;
+                if (_wallCount < MAX_WALLS) {
+                    float mx = c.x - ux * WALL_OFFSET_MM;
+                    float my = c.y - uy * WALL_OFFSET_MM;
+                    float half = WALL_LEN_MM * 0.5f;
+                    _walls[_wallCount++] = {c.id, mx - tx * half, my - ty * half, mx + tx * half, my + ty * half};
+                }
+            } else if (c.type == TARGET_CORNER) {
+                c.fixedWp = true;
+                c.wpx = c.x + ux * WAYPOINT_DIST_MM;
+                c.wpy = c.y + uy * WAYPOINT_DIST_MM;
+                // Roh V je 150*sqrt(2) za svíčkou; dvě kolmé stěny 300 mm po +-45°
+                float diag = WALL_OFFSET_MM * 1.41421356f;
+                float vx = c.x - ux * diag;
+                float vy = c.y - uy * diag;
+                float a1 = (c.wallDeg - 45.0f) * (float)M_PI / 180.0f;
+                float a2 = (c.wallDeg + 45.0f) * (float)M_PI / 180.0f;
+                if (_wallCount < MAX_WALLS)
+                    _walls[_wallCount++] = {c.id, vx, vy, vx + sinf(a1) * WALL_LEN_MM, vy + cosf(a1) * WALL_LEN_MM};
+                if (_wallCount < MAX_WALLS)
+                    _walls[_wallCount++] = {c.id, vx, vy, vx + sinf(a2) * WALL_LEN_MM, vy + cosf(a2) * WALL_LEN_MM};
+            } else {
+                c.fixedWp = false;
+            }
+        }
+    }
+
+    void loadDemoCandles() {
+        // Realistický mix ze soutěže: 1x volná, 2x u stěny, 1x v L-rohu
+        _wallsFromLidar = false;
+        _candleCount = 0;
+        _wallCount = 0;
+        addCandleRaw(620,  1250, TARGET_SOLO,   180.0f, false, 0, 0);
+        addCandleRaw(1820, 1550, TARGET_WALL,   210.0f, true,  0, 0);
+        addCandleRaw(760,  2620, TARGET_CORNER, 135.0f, true,  0, 0);
+        addCandleRaw(1760, 2980, TARGET_WALL,   250.0f, true,  0, 0);
+        rebuildManualWalls();
+    }
+
+    void addCandleRaw(float x, float y, int type, float wallDeg, bool fixedWp, float wpx, float wpy) {
+        if (_candleCount >= MAX_CANDLES) return;
+        WorldCandle& c = _candles[_candleCount];
+        c.id = _candleCount + 1;
+        c.x = x; c.y = y;
+        c.type = type;
+        c.wallDeg = norm360(wallDeg);
+        c.fixedWp = fixedWp;
+        c.wpx = wpx; c.wpy = wpy;
+        c.extinguished = false;
+        _candleCount++;
+    }
+
+    void renumber() {
+        for (int i = 0; i < _candleCount; i++) _candles[i].id = i + 1;
+    }
+
+    int findNearestCandle(float x, float y, float maxDist = 250.0f) const {
+        int best = -1;
+        for (int i = 0; i < _candleCount; i++) {
+            float d = hypotf(_candles[i].x - x, _candles[i].y - y);
+            if (d < maxDist) { maxDist = d; best = i; }
+        }
+        return best;
+    }
+
+    void addCandle(float x, float y, int type, float wallDeg) {
+        if (_mode != Mode::MANUAL) { logf("Svíčky lze přidávat jen v režimu MANUÁL."); return; }
+        if (_candleCount >= MAX_CANDLES) { logf("Maximum jsou 4 svíčky."); return; }
+        _wallsFromLidar = false;
+        x = constrain(x, 0.0f, FIELD_W_MM);
+        y = constrain(y, 0.0f, FIELD_H_MM);
+        type = constrain(type, 0, 2);
+        addCandleRaw(x, y, type, wallDeg, type != TARGET_SOLO, 0, 0);
+        rebuildManualWalls();
+        resetMission();
+        logf("Přidána svíčka #%d (%s) na (%.0f, %.0f) mm.", _candleCount, typeName(type), x, y);
+    }
+
+    void cycleCandleType(float x, float y) {
+        if (_mode != Mode::MANUAL) return;
+        int idx = findNearestCandle(x, y);
+        if (idx < 0) return;
+        _wallsFromLidar = false;
+        _candles[idx].type = (_candles[idx].type + 1) % 3;
+        rebuildManualWalls();
+        resetMission();
+        logf("Svíčka #%d přepnuta na: %s (směr %.0f°).", _candles[idx].id, typeName(_candles[idx].type), _candles[idx].wallDeg);
+    }
+
+    void rotateCandleWall(float x, float y, float delta) {
+        if (_mode != Mode::MANUAL) return;
+        int idx = findNearestCandle(x, y, 320.0f);
+        if (idx < 0) return;
+        if (_candles[idx].type == TARGET_SOLO) _candles[idx].type = TARGET_WALL;
+        _wallsFromLidar = false;
+        _candles[idx].wallDeg = norm360(_candles[idx].wallDeg + delta);
+        rebuildManualWalls();
+        resetMission();
+    }
+
+    void removeNearest(float x, float y) {
+        int best = findNearestCandle(x, y);
+        if (best < 0) return;
+        for (int i = best; i < _candleCount - 1; i++) _candles[i] = _candles[i + 1];
+        _candleCount--;
+        renumber();
+        if (!_wallsFromLidar) rebuildManualWalls();
+        resetMission();
+        logf("Svíčka odebrána, zbývá %d.", _candleCount);
+    }
+
+    void setMode(Mode m) {
+        _mode = m;
+        _candleCount = 0;
+        _wallCount = 0;
+        _wallsFromLidar = (m == Mode::LIDAR);
+        resetMission();
+        if (m == Mode::LIDAR) logf("Režim LIDAR: umísti robota a stiskni SNAPSHOT.");
+        else { loadDemoCandles(); resetMission(); logf("Režim MANUÁL: klikáním přidávej svíčky i stěny."); }
+    }
+
+    void snapshot() {
+        if (_mode != Mode::LIDAR) { logf("SNAPSHOT funguje jen v režimu LIDAR."); return; }
+        if (_liveCount == 0) { logf("LiDAR zatím nevidí žádné potvrzené svíčky."); return; }
+        _wallsFromLidar = true;
+        _candleCount = 0;
+        _wallCount = 0;
+        for (int i = 0; i < _liveCount; i++) {
+            const TargetDetail& t = _live[i];
+            float cx, cy, wx, wy;
+            robotToWorld(_start, t.candle_x, t.candle_y, cx, cy);
+            robotToWorld(_start, t.waypoint_x, t.waypoint_y, wx, wy);
+            float wdeg = bearingDeg(cx, cy, wx, wy);
+            addCandleRaw(cx, cy, t.type, wdeg, t.type != TARGET_SOLO, wx, wy);
+            int cid = _candleCount;
+            for (int w = 0; w < t.wall_count && _wallCount < MAX_WALLS; w++) {
+                WorldWall& ww = _walls[_wallCount++];
+                ww.candleId = cid;
+                robotToWorld(_start, t.walls[w].x1, t.walls[w].y1, ww.x1, ww.y1);
+                robotToWorld(_start, t.walls[w].x2, t.walls[w].y2, ww.x2, ww.y2);
+            }
+        }
+        resetMission();
+        logf("SNAPSHOT: převzato %d svíček a %d stěn z LiDARu.", _candleCount, _wallCount);
+    }
+
+    // ---------- Startovní pozice ----------
+    void place(float x, float y) {
+        float dl = x, dr = FIELD_W_MM - x, db = y, dt = FIELD_H_MM - y;
+        float m = fminf(fminf(dl, dr), fminf(db, dt));
+        x = constrain(x, START_EDGE_MM, FIELD_W_MM - START_EDGE_MM);
+        y = constrain(y, START_EDGE_MM, FIELD_H_MM - START_EDGE_MM);
+        float h;
+        if (m == db)      { y = START_EDGE_MM;               h = 0.0f;   }
+        else if (m == dt) { y = FIELD_H_MM - START_EDGE_MM;  h = 180.0f; }
+        else if (m == dl) { x = START_EDGE_MM;               h = 90.0f;  }
+        else              { x = FIELD_W_MM - START_EDGE_MM;  h = 270.0f; }
+        _start = {x, y, h};
+        if (_candleCount > 0) aimStartSilent();
+        resetMission();
+        logf("Start robota: (%.0f, %.0f) mm, úhel %.1f°.", _start.x, _start.y, _start.h);
+    }
+
+    void rotateStart(float delta) {
+        _start.h = norm360(_start.h + delta);
+        resetMission();
+    }
+
+    void aimStartSilent() {
+        int best = -1; float bd = 1e9f;
+        for (int i = 0; i < _candleCount; i++) {
+            float d = hypotf(_candles[i].x - _start.x, _candles[i].y - _start.y);
+            if (d < bd) { bd = d; best = i; }
+        }
+        if (best >= 0) _start.h = bearingDeg(_start.x, _start.y, _candles[best].x, _candles[best].y);
+    }
+
+    void aimStart() {
+        if (_candleCount == 0) { logf("Není na co mířit – mapa je prázdná."); return; }
+        aimStartSilent();
+        resetMission();
+        logf("Robot zamířen na nejbližší svíčku (%.1f°).", _start.h);
+    }
+
+    void resetMission() {
+        _pose = _start;
+        _state = State::READY;
+        _target = -1;
+        _hasVia = false;
+        _stepNo = 0;
+        _cmdId = 0;
+        strcpy(_lastCmd, "-");
+        for (int i = 0; i < _candleCount; i++) _candles[i].extinguished = false;
+        _dirty = true;
+    }
+
+    // ---------- Plánování trasy a objíždění stěn ----------
+    void waypointFor(int i, float& wx, float& wy) const {
+        const WorldCandle& c = _candles[i];
+        if (c.fixedWp) { wx = c.wpx; wy = c.wpy; return; }
+        float dx = _pose.x - c.x, dy = _pose.y - c.y;
+        float d = hypotf(dx, dy);
+        if (d < 1.0f) { dx = 0; dy = -1; d = 1; }
+        wx = c.x + dx / d * WAYPOINT_DIST_MM;
+        wy = c.y + dy / d * WAYPOINT_DIST_MM;
+    }
+
+    void extinguishPointFor(int i, float& ex, float& ey) const {
+        const WorldCandle& c = _candles[i];
+        float wx, wy;
+        waypointFor(i, wx, wy);
+        float dx = wx - c.x, dy = wy - c.y;
+        float d = hypotf(dx, dy);
+        if (d < 1.0f) { dx = 0; dy = -1; d = 1; }
+        ex = c.x + dx / d * EXTINGUISH_DIST_MM;
+        ey = c.y + dy / d * EXTINGUISH_DIST_MM;
+    }
+
+    bool segmentClear(float ax, float ay, float bx, float by) const {
+        for (int j = 0; j < _candleCount; j++) {
+            if (pointSegDist(_candles[j].x, _candles[j].y, ax, ay, bx, by) < CANDLE_CLEAR_MM)
+                return false;
+        }
+        for (int w = 0; w < _wallCount; w++) {
+            if (segSegDist(ax, ay, bx, by, _walls[w].x1, _walls[w].y1, _walls[w].x2, _walls[w].y2) < WALL_CLEAR_MM)
+                return false;
+        }
+        return true;
+    }
+
+    // Spočítá, zda lze jet na waypoint přímo, nebo je potřeba objízdný bod VIA kolem stěny/svíčky
+    bool planPathToWaypoint(int targetIdx, float wx, float wy, bool& hasVia, float& vx, float& vy, float& totalDist) const {
+        hasVia = false;
+        float direct = hypotf(wx - _pose.x, wy - _pose.y);
+        if (segmentClear(_pose.x, _pose.y, wx, wy)) {
+            totalDist = direct;
+            return true;
+        }
+
+        // Kandidáti na objízdný bod: kolem cílové svíčky/stěny i kolmo kolem ostatních svíček
+        float bestLen = 1e9f;
+        bool found = false;
+        auto tryCand = [&](float cx, float cy) {
+            if (cx < ROBOT_RADIUS_MM || cx > FIELD_W_MM - ROBOT_RADIUS_MM ||
+                cy < ROBOT_RADIUS_MM || cy > FIELD_H_MM - ROBOT_RADIUS_MM) return;
+            if (!segmentClear(_pose.x, _pose.y, cx, cy)) return;
+            if (!segmentClear(cx, cy, wx, wy)) return;
+            float len = hypotf(cx - _pose.x, cy - _pose.y) + hypotf(wx - cx, wy - cy);
+            if (len < bestLen) { bestLen = len; vx = cx; vy = cy; found = true; }
+        };
+
+        const WorldCandle& tc = _candles[targetIdx];
+        const float radii[2] = {450.0f, 600.0f};
+        for (int r = 0; r < 2; r++) {
+            for (int deg = 0; deg < 360; deg += 30) {
+                float a = deg * (float)M_PI / 180.0f;
+                tryCand(tc.x + sinf(a) * radii[r], tc.y + cosf(a) * radii[r]);
+            }
+        }
+        // Kolmice kolem překážejících svíček
+        float dx = wx - _pose.x, dy = wy - _pose.y;
+        float dl = hypotf(dx, dy);
+        if (dl > 1.0f) {
+            float nx = -dy / dl, ny = dx / dl;
+            for (int j = 0; j < _candleCount; j++) {
+                if (j == targetIdx) continue;
+                tryCand(_candles[j].x + nx * 380.0f, _candles[j].y + ny * 380.0f);
+                tryCand(_candles[j].x - nx * 380.0f, _candles[j].y - ny * 380.0f);
+            }
+        }
+
+        if (found) {
+            hasVia = true;
+            totalDist = bestLen;
+            return true;
+        }
+        totalDist = direct;
+        return false;
+    }
+
+    int remaining() const {
+        int r = 0;
+        for (int i = 0; i < _candleCount; i++) if (!_candles[i].extinguished) r++;
+        return r;
+    }
+
+    // ---------- Jeden krok mise ----------
+    void step() {
+        _stepNo++;
+        switch (_state) {
+        case State::READY: {
+            if (_candleCount == 0) {
+                _stepNo--;
+                logf("Žádné svíčky v mapě – přidej je nebo udělej SNAPSHOT.");
+                return;
+            }
+            int best = -1; float bd = 1e9f;
+            bool bestVia = false; float bvx = 0, bvy = 0; bool bestClear = true;
+            for (int i = 0; i < _candleCount; i++) {
+                if (_candles[i].extinguished) continue;
+                float wx, wy, dist, vx = 0, vy = 0;
+                bool hv = false;
+                waypointFor(i, wx, wy);
+                bool ok = planPathToWaypoint(i, wx, wy, hv, vx, vy, dist);
+                float score = ok ? dist : (dist + 2000.0f);
+                if (score < bd) { bd = score; best = i; bestVia = hv; bvx = vx; bvy = vy; bestClear = ok; }
+            }
+            if (best < 0) { _state = State::DONE; logf("Všechny svíčky jsou zhasnuté. Mise hotová!"); return; }
+            _target = best;
+            _hasVia = bestVia;
+            _viaX = bvx; _viaY = bvy;
+            float wx, wy;
+            waypointFor(best, wx, wy);
+            strcpy(_lastCmd, "- (jen výpočet)");
+            if (_hasVia) {
+                float d1 = hypotf(_viaX - _pose.x, _viaY - _pose.y);
+                float d2 = hypotf(wx - _viaX, wy - _viaY);
+                logf("[%d] VÝBĚR: svíčka #%d (%s) – stěna v cestě, objížďka přes VIA (%.0f, %.0f), celkem %.0f mm.",
+                     _stepNo, _candles[best].id, typeName(_candles[best].type), _viaX, _viaY, d1 + d2);
+                _state = State::TURN_TO_VIA;
+            } else {
+                float d = hypotf(wx - _pose.x, wy - _pose.y);
+                float turn = angleDiff(bearingDeg(_pose.x, _pose.y, wx, wy), _pose.h);
+                logf("[%d] VÝBĚR: svíčka #%d (%s) – přímá trasa, otočit %+.1f°, ujet %.0f mm na šipku.",
+                     _stepNo, _candles[best].id, typeName(_candles[best].type), turn, d);
+                if (!bestClear) logf("POZOR: nenašla se bezkolizní objížďka – trasa vede blízko překážky!");
+                _state = State::TURN_TO_WP;
+            }
+            break;
+        }
+        case State::TURN_TO_VIA: {
+            float turn = angleDiff(bearingDeg(_pose.x, _pose.y, _viaX, _viaY), _pose.h);
+            _pose.h = norm360(_pose.h + turn);
+            snprintf(_lastCmd, sizeof(_lastCmd), "TR,%u,%.1f,%.0f", ++_cmdId, turn, TURN_SPEED_PCT);
+            logf("[%d] OTOČENÍ k objízdnému bodu VIA o %+.1f° → úhel %.1f°.", _stepNo, turn, _pose.h);
+            _state = State::DRIVE_TO_VIA;
+            break;
+        }
+        case State::DRIVE_TO_VIA: {
+            float d = hypotf(_viaX - _pose.x, _viaY - _pose.y);
+            _pose.x = _viaX; _pose.y = _viaY;
+            _hasVia = false;
+            snprintf(_lastCmd, sizeof(_lastCmd), "MV,%u,%.0f,%.0f", ++_cmdId, d, DRIVE_SPEED_PCT);
+            logf("[%d] OBJÍŽĎKA %.0f mm kolem stěny na bod VIA.", _stepNo, d);
+            _state = State::TURN_TO_WP;
+            break;
+        }
+        case State::TURN_TO_WP: {
+            float wx, wy;
+            waypointFor(_target, wx, wy);
+            float turn = angleDiff(bearingDeg(_pose.x, _pose.y, wx, wy), _pose.h);
+            _pose.h = norm360(_pose.h + turn);
+            snprintf(_lastCmd, sizeof(_lastCmd), "TR,%u,%.1f,%.0f", ++_cmdId, turn, TURN_SPEED_PCT);
+            logf("[%d] OTOČENÍ na nájezdový bod šipky o %+.1f° → úhel %.1f°.", _stepNo, turn, _pose.h);
+            _state = State::DRIVE_TO_WP;
+            break;
+        }
+        case State::DRIVE_TO_WP: {
+            float wx, wy;
+            waypointFor(_target, wx, wy);
+            float d = hypotf(wx - _pose.x, wy - _pose.y);
+            _pose.x = wx; _pose.y = wy;
+            snprintf(_lastCmd, sizeof(_lastCmd), "MV,%u,%.0f,%.0f", ++_cmdId, d, DRIVE_SPEED_PCT);
+            logf("[%d] JÍZDA %.0f mm na nájezdový bod šipky (38 cm před svíčkou).", _stepNo, d);
+            _state = State::TURN_TO_CANDLE;
+            break;
+        }
+        case State::TURN_TO_CANDLE: {
+            const WorldCandle& c = _candles[_target];
+            float turn = angleDiff(bearingDeg(_pose.x, _pose.y, c.x, c.y), _pose.h);
+            _pose.h = norm360(_pose.h + turn);
+            snprintf(_lastCmd, sizeof(_lastCmd), "TR,%u,%.1f,%.0f", ++_cmdId, turn, TURN_SPEED_PCT);
+            logf("[%d] NATOČENÍ po šipce na svíčku #%d o %+.1f°.", _stepNo, c.id, turn);
+            _state = State::APPROACH_CANDLE;
+            break;
+        }
+        case State::APPROACH_CANDLE: {
+            float ex, ey;
+            extinguishPointFor(_target, ex, ey);
+            float d = hypotf(ex - _pose.x, ey - _pose.y);
+            _pose.x = ex; _pose.y = ey;
+            snprintf(_lastCmd, sizeof(_lastCmd), "MV,%u,%.0f,%.0f", ++_cmdId, d, APPROACH_SPEED_PCT);
+            logf("[%d] DOJEZD po šipce %.0f mm dovnitř kruhu (20 cm před svíčkou).", _stepNo, d);
+            _state = State::EXTINGUISH;
+            break;
+        }
+        case State::EXTINGUISH: {
+            WorldCandle& c = _candles[_target];
+            c.extinguished = true;
+            snprintf(_lastCmd, sizeof(_lastCmd), "EX,%u,%lu", ++_cmdId, (unsigned long)EXTINGUISH_MS);
+            logf("[%d] HAŠENÍ svíčky #%d (RBCX: větrák + kývání ±8°). Zhasnuto %d/%d.",
+                 _stepNo, c.id, _candleCount - remaining(), _candleCount);
+            _state = State::BACK_OFF;
+            break;
+        }
+        case State::BACK_OFF: {
+            float h = _pose.h * (float)M_PI / 180.0f;
+            _pose.x -= sinf(h) * BACKOFF_MM;
+            _pose.y -= cosf(h) * BACKOFF_MM;
+            snprintf(_lastCmd, sizeof(_lastCmd), "MV,%u,%.0f,%.0f", ++_cmdId, -BACKOFF_MM, DRIVE_SPEED_PCT);
+            _target = -1;
+            _hasVia = false;
+            if (remaining() > 0) {
+                _state = State::READY;
+                logf("[%d] COUVNUTÍ o %.0f mm ven z kruhu. Zbývající svíčky: %d.", _stepNo, BACKOFF_MM, remaining());
+            } else {
+                _state = State::DONE;
+                logf("[%d] COUVNUTÍ o %.0f mm. Všechny svíčky zhasnuty – MISE HOTOVÁ!", _stepNo, BACKOFF_MM);
+            }
+            break;
+        }
+        case State::DONE:
+            _stepNo--;
+            logf("Mise je hotová. Stiskni RESET pro nový pokus.");
+            break;
+        }
+    }
+
+    static const char* stateName(State s) {
+        switch (s) {
+            case State::READY:           return "READY";
+            case State::TURN_TO_VIA:     return "TURN_TO_VIA";
+            case State::DRIVE_TO_VIA:    return "DRIVE_TO_VIA";
+            case State::TURN_TO_WP:      return "TURN_TO_WP";
+            case State::DRIVE_TO_WP:     return "DRIVE_TO_WP";
+            case State::TURN_TO_CANDLE:  return "TURN_TO_CANDLE";
+            case State::APPROACH_CANDLE: return "APPROACH_CANDLE";
+            case State::EXTINGUISH:      return "EXTINGUISH";
+            case State::BACK_OFF:        return "BACK_OFF";
+            default:                     return "DONE";
+        }
+    }
+    static const char* nextText(State s) {
+        switch (s) {
+            case State::READY:           return "Vybrat nejbližší svíčku";
+            case State::TURN_TO_VIA:     return "Otočit k objížďce (VIA)";
+            case State::DRIVE_TO_VIA:    return "Objet stěnu na VIA";
+            case State::TURN_TO_WP:      return "Otočit k nájezdové šipce";
+            case State::DRIVE_TO_WP:     return "Dojet na začátek šipky";
+            case State::TURN_TO_CANDLE:  return "Natočit po šipce na svíčku";
+            case State::APPROACH_CANDLE: return "Dojet do kruhu (20 cm)";
+            case State::EXTINGUISH:      return "Sfouknout svíčku (RBCX)";
+            case State::BACK_OFF:        return "Couvnout ven o 20 cm";
+            default:                     return "Mise hotová";
+        }
+    }
+
+    void sendState(Stream& out) {
+        flushLogs(out);
+        char buf[180];
+        snprintf(buf, sizeof(buf),
+                 "{\"sim\":1,\"mode\":\"%s\",\"state\":\"%s\",\"next\":\"%s\",\"step\":%d,\"cmd\":\"%s\",",
+                 _mode == Mode::LIDAR ? "LIDAR" : "MANUAL", stateName(_state), nextText(_state), _stepNo, _lastCmd);
+        out.print(buf);
+        snprintf(buf, sizeof(buf), "\"robot\":[%.1f,%.1f,%.2f],\"start\":[%.1f,%.1f,%.2f],",
+                 _pose.x, _pose.y, _pose.h, _start.x, _start.y, _start.h);
+        out.print(buf);
+
+        int tid = (_target >= 0) ? _candles[_target].id : -1;
+        float twx = 0, twy = 0;
+        if (_target >= 0) waypointFor(_target, twx, twy);
+        snprintf(buf, sizeof(buf), "\"target\":%d,\"twp\":[%.1f,%.1f],\"via\":[%d,%.1f,%.1f],\"done\":%d,\"total\":%d,",
+                 tid, twx, twy, _hasVia ? 1 : 0, _viaX, _viaY, _candleCount - remaining(), _candleCount);
+        out.print(buf);
+
+        out.print(F("\"cands\":["));
+        for (int i = 0; i < _candleCount; i++) {
+            float wx, wy;
+            waypointFor(i, wx, wy);
+            snprintf(buf, sizeof(buf), "%s[%d,%.1f,%.1f,%.1f,%.1f,%d,%d]", i ? "," : "",
+                     _candles[i].id, _candles[i].x, _candles[i].y, wx, wy,
+                     _candles[i].extinguished ? 1 : 0, _candles[i].type);
+            out.print(buf);
+        }
+        out.print(F("],\"walls\":["));
+        for (int i = 0; i < _wallCount; i++) {
+            snprintf(buf, sizeof(buf), "%s[%.1f,%.1f,%.1f,%.1f]", i ? "," : "",
+                     _walls[i].x1, _walls[i].y1, _walls[i].x2, _walls[i].y2);
+            out.print(buf);
+        }
+        out.print(F("],\"live\":["));
+        if (_mode == Mode::LIDAR) {
+            for (int i = 0; i < _liveCount; i++) {
+                float cx, cy;
+                robotToWorld(_start, _live[i].candle_x, _live[i].candle_y, cx, cy);
+                snprintf(buf, sizeof(buf), "%s[%.1f,%.1f,%d]", i ? "," : "", cx, cy, (int)_live[i].type);
+                out.print(buf);
+            }
+        }
+        snprintf(buf, sizeof(buf), "],\"fps\":%.1f,\"scans\":%lu,\"field\":[%.0f,%.0f]}",
+                 _lidarFps, (unsigned long)_lidarScans, FIELD_W_MM, FIELD_H_MM);
+        out.println(buf);
+    }
+};
+
+} // namespace Sim
