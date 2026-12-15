@@ -4,6 +4,7 @@
 #include "filter_pipeline.h"
 #include "detector.h"
 #include "comm_protocol.h"
+#include "rbcx_link.h"
 
 // ============================================================
 //  LIDAR_SVICKY_27 - Testovací framework pro Waveshare D200
@@ -18,6 +19,7 @@
 // Instance subsystémů
 D200Driver lidar(Serial2, LIDAR_RX_PIN, LIDAR_TX_PIN);
 CommProtocol comm(Serial);
+RbcxLink rbcx(Serial1, LIDAR_TO_RBCX_RX_PIN, LIDAR_TO_RBCX_TX_PIN);
 
 // Výchozí konfigurace filtrů
 FilterConfig config = {
@@ -48,12 +50,16 @@ void setup() {
     // Inicializace LiDAR driveru (Serial2 @ 230400, RX buffer 2048 B)
     lidar.init();
 
-    Serial.println(F("# [INIT] Kybernoid 27 - D200 LiDAR Test Framework Ready"));
+    // Inicializace rychlého obousměrného UART1 spojení s RBCX (460800 Bd)
+    rbcx.init();
+
+    Serial.println(F("# [INIT] Kybernoid 27 - D200 LiDAR + RBCX Link Ready"));
 }
 
 void loop() {
-    // 1. Čtení přicházejících bajtů z LiDARu
+    // 1. Čtení přicházejících bajtů z LiDARu a komunikace s RBCX (handshake + telemetrie)
     lidar.update(config);
+    rbcx.update();
 
     // 2. Kontrola příkazů z PC přes USB Serial
     bool resetMapRequested = false;
