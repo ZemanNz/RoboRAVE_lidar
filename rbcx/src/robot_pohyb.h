@@ -9,19 +9,18 @@
 // ============================================================================
 // HARDWAROVÁ KONFIGURACE PODVOZKU (upravit podle nového robota)
 // ============================================================================
-constexpr rb::MotorId MOTOR_LEFT_ID  = rb::MotorId::M2;
-constexpr rb::MotorId MOTOR_RIGHT_ID = rb::MotorId::M3;
+constexpr rb::MotorId MOTOR_LEFT_ID  = rb::MotorId::M4;
+constexpr rb::MotorId MOTOR_RIGHT_ID = rb::MotorId::M1;
 
-// Polarita motorů:
-//   Vpřed:  M2 = záporná rychlost (-), M3 = kladná rychlost (+)
-//   Doleva: M2 = kladná (+),           M3 = kladná (+)
-constexpr bool POLARITY_SWITCH_LEFT  = true;
-constexpr bool POLARITY_SWITCH_RIGHT = false;
+// Polarita motorů (otočeno z původního Cheesecaku, aby kladná rychlost jela DOPŘEDU):
+constexpr bool POLARITY_SWITCH_LEFT  = false;
+constexpr bool POLARITY_SWITCH_RIGHT = true;
 
-constexpr float LEFT_WHEEL_DIAMETER_MM  = 61.943f;
-constexpr float RIGHT_WHEEL_DIAMETER_MM = 62.057f;
-constexpr float WHEEL_BASE_MM           = 145.652f;
-constexpr float PREVOD_MOTORU           = 905.95f;   // tiků na 1 otáčku kola
+// Rozměry převzaté z RBCX-VYSKOV-25 (robotka.h):
+constexpr float LEFT_WHEEL_DIAMETER_MM  = 68.0f;
+constexpr float RIGHT_WHEEL_DIAMETER_MM = 68.3f;
+constexpr float WHEEL_BASE_MM           = 225.0f;    // 22.5 cm rozteč kol
+constexpr float PREVOD_MOTORU           = 1983.3f;   // tiků na 1 otáčku kola (RBCX-VYSKOV-25: 1983.3)
 constexpr float MOTOR_MAX_TICKS_PER_SEC = 5200.0f;
 
 constexpr float WHEEL_CIRCUMFERENCE_LEFT_MM  = 3.14159265f * LEFT_WHEEL_DIAMETER_MM;

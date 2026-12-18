@@ -1,26 +1,34 @@
 #pragma once
 
+#include "RBCX.h"
 #include <Arduino.h>
 #include <Wire.h>
-#include <Adafruit_MPU6050.h>
-#include <Adafruit_Sensor.h>
 #include <cmath>
 
 // ============================================================================
 //  gyro_mpu6050.h
-//  Samostatný ovladač externího gyroskopu MPU-6050 přes I2C (Wire)
-//  Portováno z projektu Antenka (2026_RD) pro použití s robot_pohyb.h na RBCX.
+//  Samostatný ovladač externího gyroskopu MPU-6050 / MPU-6500 (klon 0x70) přes I2C (Wire)
+//  Přímé čtení přes Wire (bez striktní kontroly WHO_AM_I == 0x68 z Adafruit knihovny),
+//  takže funguje s originálním MPU-6050 (0x68) i s MPU-6500 / klony (0x70, 0x71, ...).
 //  - Automatická detekce I2C adresy (0x68 / 0x69)
-//  - Počáteční kalibrace driftu (offset ze 100 vzorků v klidu)
+//  - Počáteční kalibrace driftu (offset ze 100 vzorků v klidu) + LED signalizace
 //  - Filtr extrémního I2C šumu (>1700 deg/s) + mrtvé pásmo (0.15 deg/s)
 //  - FreeRTOS task na Core 1 (1000 Hz integrace úhlu + dolní propust rychlosti)
 // ============================================================================
 
-// I2C piny pro externí MPU-6050 (uprav podle fyzického zapojení na RBCX)
-// Standardní ESP32 I2C: SDA = 21, SCL = 22 (Antenka měla 14 / 26)
+// I2C piny pro externí MPU-6050 / MPU-6500 na RBCX (potvrzeno I2C scanem)
 constexpr int MPU_I2C_SDA_PIN = 21;
 constexpr int MPU_I2C_SCL_PIN = 22;
-constexpr uint32_t MPU_I2C_FREQ = 400000;
+constexpr uint32_t MPU_I2C_FREQ = 100000; // 100 kHz (spolehlivé na delších kabelech, 400 kHz vypadávalo)
+
+// Registry MPU-6050 / MPU-6500
+constexpr uint8_t MPU_REG_PWR_MGMT_1  = 0x6B;
+constexpr uint8_t MPU_REG_CONFIG      = 0x1A;
+constexpr uint8_t MPU_REG_GYRO_CONFIG = 0x1B;
+constexpr uint8_t MPU_REG_GYRO_XOUT_H = 0x43;
+constexpr uint8_t MPU_REG_WHO_AM_I    = 0x75;
+// Rozsah ±2000 deg/s (GYRO_CONFIG = 0x18) -> 16.4 LSB / (deg/s)
+constexpr float   MPU_GYRO_LSB_PER_DEG_S = 16.4f;
 
 enum class GyroAxis {
     X,
@@ -28,23 +36,20 @@ enum class GyroAxis {
     Z
 };
 
-// 1. OSA GYROSKOPU: deska MPU-6050 naležato -> osa Z
+// 1. OSA GYROSKOPU: deska naležato -> osa Z
 constexpr GyroAxis GYRO_AXIS = GyroAxis::Z;
 
 // 2. SMĚR OSY (POLARITA):
 //    Kompasový globální úhel:
 //      - Otočení DOLEVA:  0° -> 270° (-90°) -> 180° -> 90° -> 0° (úhel KLESÁ)
 //      - Otočení DOPRAVA: 0° -> 90° -> 180° -> 270° -> 0°        (úhel ROSTE)
-//    Pokud při otáčení DOLEVA raw úhel roste (+), nech -1.0f; jinak změň na +1.0f.
-constexpr float GYRO_DIRECTION = -1.0f;
+//    Ověřeno testem na stole: při otočení DOPRAVA raw Z roste -> +1.0f.
+constexpr float GYRO_DIRECTION = 1.0f;
 
 // 3. KALIBRACE MĚŘÍTKA (proti přetáčení / nedotáčení – doladit podle testu BTN_UP):
 //    - Pokud robot fyzicky PŘETOČÍ (otočí se o víc než 90°/180°), ZVYŠ toto číslo (např. 1.02f).
 //    - Pokud robot fyzicky NEDOTOČÍ (otočí se o míň než 90°/180°), SNIŽ toto číslo (např. 0.98f).
 constexpr float GYRO_SCALE_CORRECTION = 1.000f;
-
-// Převodní konstanta rad/s -> deg/s
-constexpr float RAD_TO_DEG_F = 180.0f / 3.14159265358979323846f;
 
 // Globální cílový směr robota v hřišti [0°, 360°)
 inline float& globalHeadingRef() {
@@ -54,7 +59,8 @@ inline float& globalHeadingRef() {
 #define global_heading (globalHeadingRef())
 
 struct GyroState {
-    Adafruit_MPU6050 mpu;
+    uint8_t addr = 0;                    // 0x68 nebo 0x69
+    uint8_t whoAmI = 0;
     float angle = 0.0f;
     float offset = 0.0f;
     float rawOffset = 0.0f;              // Offset v deg/s
@@ -77,6 +83,22 @@ inline GyroState& getGyroState() {
     return state;
 }
 
+inline bool mpuWriteReg(uint8_t addr, uint8_t reg, uint8_t val) {
+    Wire.beginTransmission(addr);
+    Wire.write(reg);
+    Wire.write(val);
+    return (Wire.endTransmission() == 0);
+}
+
+inline bool mpuReadReg(uint8_t addr, uint8_t reg, uint8_t &outVal) {
+    Wire.beginTransmission(addr);
+    Wire.write(reg);
+    if (Wire.endTransmission(false) != 0) return false;
+    if (Wire.requestFrom((uint8_t)addr, (uint8_t)1) != 1) return false;
+    outVal = Wire.read();
+    return true;
+}
+
 // Normalizuje libovolný úhel do rozsahu [0°, 360°)
 inline float normalizeAngle360(float angle) {
     float a = std::fmod(angle, 360.0f);
@@ -94,19 +116,33 @@ inline float gyroAngleDiff(float target_deg, float current_deg) {
     return diff;
 }
 
-// Přečte vybranou osu z externího MPU-6050 a vrátí ji v deg/s
+// Přečte 6 bajtů surových dat gyroskopu z MPU-6050/6500 a vrátí zvolenou osu v deg/s
 inline bool gyroReadSampleDegPerSec(float &out_deg_s) {
     auto &state = getGyroState();
-    sensors_event_t a, g, temp;
-    if (!state.mpu.getEvent(&a, &g, &temp)) {
+    if (state.addr == 0) {
         state.lastReadOk = false;
         return false;
     }
 
+    Wire.beginTransmission(state.addr);
+    Wire.write(MPU_REG_GYRO_XOUT_H);
+    if (Wire.endTransmission(false) != 0) {
+        state.lastReadOk = false;
+        return false;
+    }
+    if (Wire.requestFrom((uint8_t)state.addr, (uint8_t)6) != 6) {
+        state.lastReadOk = false;
+        return false;
+    }
+
+    int16_t rawX = (int16_t)((Wire.read() << 8) | Wire.read());
+    int16_t rawY = (int16_t)((Wire.read() << 8) | Wire.read());
+    int16_t rawZ = (int16_t)((Wire.read() << 8) | Wire.read());
+
     state.lastReadOk = true;
-    state.lastRawGyroX = g.gyro.x * RAD_TO_DEG_F;
-    state.lastRawGyroY = g.gyro.y * RAD_TO_DEG_F;
-    state.lastRawGyroZ = g.gyro.z * RAD_TO_DEG_F;
+    state.lastRawGyroX = (float)rawX / MPU_GYRO_LSB_PER_DEG_S;
+    state.lastRawGyroY = (float)rawY / MPU_GYRO_LSB_PER_DEG_S;
+    state.lastRawGyroZ = (float)rawZ / MPU_GYRO_LSB_PER_DEG_S;
 
     switch (GYRO_AXIS) {
         case GyroAxis::X: out_deg_s = state.lastRawGyroX; break;
@@ -115,6 +151,21 @@ inline bool gyroReadSampleDegPerSec(float &out_deg_s) {
         default:          out_deg_s = state.lastRawGyroZ; break;
     }
     return true;
+}
+
+// Pomocná LED signalizace odpočtu (blikání žluté LED po dobu durationMs)
+inline void gyroBlinkYellowWait(uint32_t durationMs, uint32_t periodMs = 150) {
+    auto &leds = rb::Manager::get().leds();
+    leds.green(false);
+    leds.red(false);
+    uint32_t t0 = millis();
+    bool on = false;
+    while (millis() - t0 < durationMs) {
+        on = !on;
+        leds.yellow(on);
+        vTaskDelay(pdMS_TO_TICKS(periodMs));
+    }
+    leds.yellow(false);
 }
 
 inline void gyroTask(void *pvParameters) {
@@ -129,6 +180,10 @@ inline void gyroTask(void *pvParameters) {
         if (state.calibrateRequested) {
             state.calibrateRequested = false;
             state.isCalibrating = true;
+            auto &leds = rb::Manager::get().leds();
+            Serial.println("[gyroTask] Prekalibrace za 2 s - NEHYBEJ ROBOTEM!");
+            gyroBlinkYellowWait(2000, 150);
+            leds.red(true);  // Červená = právě se měří 100 vzorků (modrá LED na desce nefunguje)
             float sum = 0.0f;
             const int samples = 100;
             int successful_reads = 0;
@@ -140,6 +195,7 @@ inline void gyroTask(void *pvParameters) {
                 }
                 vTaskDelay(pdMS_TO_TICKS(10));
             }
+            leds.red(false);
             state.rawOffset = sum / (float)(successful_reads > 0 ? successful_reads : 1);
             state.angle = 0.0f;
             state.offset = 0.0f;
@@ -147,6 +203,12 @@ inline void gyroTask(void *pvParameters) {
             state.currentRateDegPerSec = 0.0f;
             lastTime = micros();
             state.isCalibrating = false;
+            // 2x zelené bliknutí = kalibrace hotová
+            for (int i = 0; i < 2; i++) {
+                leds.green(true);  vTaskDelay(pdMS_TO_TICKS(120));
+                leds.green(false); vTaskDelay(pdMS_TO_TICKS(120));
+            }
+            leds.yellow(true);
             Serial.printf("[gyroTask] Prekalibrovano (%d/%d). Novy rawOffset: %.4f deg/s\n",
                           successful_reads, samples, state.rawOffset);
             continue;
@@ -183,7 +245,7 @@ inline void gyroTask(void *pvParameters) {
             state.angle += corrected_rate * dt;
         } else {
             if (task_loop_count % 1000 == 0) {
-                Serial.println("[gyroTask] CHYBA: Cteni z externiho MPU-6050 selhalo!");
+                Serial.println("[gyroTask] CHYBA: Cteni z MPU-6050/6500 selhalo!");
             }
         }
 
@@ -192,14 +254,14 @@ inline void gyroTask(void *pvParameters) {
 }
 
 /**
- * \brief Inicializuje I2C sběrnici a externí MPU-6050 (0x68 / 0x69),
- *        nastaví rozsah +-2000 deg/s a DLPF 21 Hz, zkalibruje offset v klidu
+ * \brief Inicializuje I2C sběrnici a externí MPU-6050 / MPU-6500 (0x68 / 0x69),
+ *        nastaví rozsah +-2000 deg/s a DLPF ~20 Hz, zkalibruje offset v klidu
  *        ze 100 vzorků a spustí gyroTask na Core 1.
  */
 inline bool gyroInit() {
     auto &state = getGyroState();
     if (state.initialized) {
-        Serial.println("[gyroInit] Externi MPU-6050 uz je inicializovany.");
+        Serial.println("[gyroInit] Gyroskop uz je inicializovany.");
         return true;
     }
 
@@ -209,36 +271,42 @@ inline bool gyroInit() {
     Wire.setTimeOut(20);
     delay(100);
 
-    bool status = false;
     uint8_t detected_addr = 0;
-
-    if (state.mpu.begin(0x68, &Wire)) {
-        status = true;
+    uint8_t who = 0;
+    if (mpuReadReg(0x68, MPU_REG_WHO_AM_I, who)) {
         detected_addr = 0x68;
-    } else if (state.mpu.begin(0x69, &Wire)) {
-        status = true;
+    } else if (mpuReadReg(0x69, MPU_REG_WHO_AM_I, who)) {
         detected_addr = 0x69;
     }
 
-    if (!status) {
+    if (detected_addr == 0) {
         Serial.println("=================================================================");
-        Serial.println("KRITICKA CHYBA: Externi MPU-6050 nenalezen na 0x68 ani 0x69!");
-        Serial.println("Zkontroluj zapojeni SDA/SCL, napajeni 3.3V/5V a GND.");
+        Serial.printf("KRITICKA CHYBA: Externi MPU-6050/6500 nenalezen na 0x68 ani 0x69 (SDA=%d, SCL=%d)!\n",
+                      MPU_I2C_SDA_PIN, MPU_I2C_SCL_PIN);
         Serial.println("=================================================================");
+        rb::Manager::get().leds().red(true);
+        rb::Manager::get().leds().yellow(false);
         return false;
     }
 
-    Serial.printf("[gyroInit] Externi MPU-6050 nalezen na adrese 0x%02X.\n", detected_addr);
+    state.addr = detected_addr;
+    state.whoAmI = who;
+    Serial.printf("[gyroInit] Senzor nalezen na 0x%02X (WHO_AM_I = 0x%02X).\n", detected_addr, who);
 
-    // Rozsah 2000 deg/s proti saturaci při rychlých pohybech + filtr 21 Hz (stejně jako Antenka)
-    state.mpu.setAccelerometerRange(MPU6050_RANGE_2_G);
-    state.mpu.setGyroRange(MPU6050_RANGE_2000_DEG);
-    state.mpu.setFilterBandwidth(MPU6050_BAND_21_HZ);
-    delay(100);
+    // Probuzení čipu, rozsah +-2000 deg/s a filtr DLPF ~20 Hz (stejně jako Antenka)
+    mpuWriteReg(detected_addr, MPU_REG_PWR_MGMT_1, 0x00);
+    delay(50);
+    mpuWriteReg(detected_addr, MPU_REG_CONFIG, 0x04);       // DLPF ~20 Hz
+    mpuWriteReg(detected_addr, MPU_REG_GYRO_CONFIG, 0x18);  // ±2000 deg/s (16.4 LSB/deg/s)
+    delay(50);
 
+    auto &leds = rb::Manager::get().leds();
     Serial.println("=============================================");
-    Serial.println("Kalibruji externi MPU-6050... NEHYBEJ ROBOTEM!");
+    Serial.println("Kalibrace gyroskopu zacne za 3 s... POLOZ A NEHYBEJ ROBOTEM!");
     Serial.println("=============================================");
+    gyroBlinkYellowWait(3000, 150);
+    Serial.println("Kalibruji...");
+    leds.red(true);
 
     float sum = 0.0f;
     const int samples = 100;
@@ -259,6 +327,7 @@ inline bool gyroInit() {
         delay(10);
     }
 
+    leds.red(false);
     state.rawOffset = sum / (float)(successful_reads > 0 ? successful_reads : 1);
     state.angle = 0.0f;
     state.offset = 0.0f;
@@ -267,9 +336,16 @@ inline bool gyroInit() {
     state.initialized = true;
     global_heading = 0.0f;
 
-    Serial.printf("MPU-6050 kalibrace hotova (%d/%d). rawOffset = %.4f deg/s\n",
+    Serial.printf("Kalibrace hotova (%d/%d). rawOffset = %.4f deg/s\n",
                   successful_reads, samples, state.rawOffset);
     Serial.println("=============================================");
+
+    // 3x zelené bliknutí = kalibrace úspěšně dokončena
+    for (int i = 0; i < 3; i++) {
+        leds.green(true);  delay(120);
+        leds.green(false); delay(120);
+    }
+    leds.yellow(true);
 
     xTaskCreatePinnedToCore(
         gyroTask,
