@@ -1,7 +1,7 @@
 #include "RBCX.h"
 #include <Arduino.h>
 
-auto &man = rb::Manager::get();
+auto& man = rb::Manager::get();
 
 #include "robot_pohyb.h"
 #include "uart_bridge.h"
@@ -9,35 +9,30 @@ auto &man = rb::Manager::get();
 constexpr float SPEED_TURN = 20.0f;
 
 // ============================================================================
-// TEST OTÁČENÍ GYROSKOPEM (pro doladění GYRO_SCALE_CORRECTION)
-// Sekvence: +90° doprava -> pauza -> -180° doleva -> pauza -> +90° doprava (cíl 0°)
+//  TEST OTÁČENÍ (tlačítko UP): +90° R -> -180° L -> +90° R (návrat na 0°)
 // ============================================================================
-void test_turn_calibration() {
+void testTurnCalibration() {
+    struct TurnStep { const char* label; float targetDeg; int dir; uint32_t pauseMs; };
+    static const TurnStep steps[] = {
+        { "+90° DOPRAVA",  90.0f, +1, 1500 },
+        { "-180° DOLEVA", 270.0f, -1, 1500 },
+        { "+90° DOPRAVA",   0.0f, +1,  500 },
+    };
+
     clearMotionAbort();
     Serial.println("=== TEST OTACENI (90 R -> 180 L -> 90 R): START za 2 s ===");
     gyroBlinkYellowWait(2000, 150);
     man.leds().green(true);
     gyroReset();
 
-    Serial.printf("[TURN] 0) Start: %.2f°\n", gyroGetAngle360());
-
-    Serial.println("[TURN] 1) +90° DOPRAVA (cil: 90.0°)");
-    turn_gyro(90.0f, SPEED_TURN, 5000, +1);
-    delay(1500);
-    Serial.printf("[TURN] Po kroku 1 (cil 90.0°):  %.2f° (chyba %+.2f°)\n",
-                  gyroGetAngle360(), gyroAngleDiff(90.0f, gyroGetAngle()));
-
-    Serial.println("[TURN] 2) -180° DOLEVA (cil: 270.0°)");
-    turn_gyro(270.0f, SPEED_TURN, 5000, -1);
-    delay(1500);
-    Serial.printf("[TURN] Po kroku 2 (cil 270.0°): %.2f° (chyba %+.2f°)\n",
-                  gyroGetAngle360(), gyroAngleDiff(270.0f, gyroGetAngle()));
-
-    Serial.println("[TURN] 3) +90° DOPRAVA (cil: 0.0°)");
-    turn_gyro(0.0f, SPEED_TURN, 5000, +1);
-    delay(500);
-    Serial.printf("[TURN] Po kroku 3 (cil 0.0°):   %.2f° (chyba %+.2f°)\n",
-                  gyroGetAngle360(), gyroAngleDiff(0.0f, gyroGetAngle()));
+    Serial.printf("[TURN] Start: %.2f°\n", gyroGetAngle360());
+    for (const auto& s : steps) {
+        Serial.printf("[TURN] %s (cil %.1f°)\n", s.label, s.targetDeg);
+        turn_gyro(s.targetDeg, SPEED_TURN, 5000, s.dir);
+        delay(s.pauseMs);
+        Serial.printf("[TURN] Vysledek: %.2f° (chyba %+.2f°)\n",
+                      gyroGetAngle360(), gyroAngleDiff(s.targetDeg, gyroGetAngle()));
+    }
 
     Serial.println("=== TEST OTACENI: HOTOVO ===");
     man.leds().green(false);
@@ -45,9 +40,9 @@ void test_turn_calibration() {
 }
 
 // ============================================================================
-// TEST 1000 mm ROVNĚ (levé tlačítko)
+//  TEST 1000 mm ROVNĚ (tlačítko LEFT)
 // ============================================================================
-void test_one_meter() {
+void testOneMeter() {
     clearMotionAbort();
     Serial.println("=== TEST 1000 mm ROVNE: START za 2 s (pust robota!) ===");
     gyroBlinkYellowWait(2000, 150);
@@ -62,7 +57,7 @@ void test_one_meter() {
 }
 
 // ============================================================================
-// SETUP & LOOP
+//  SETUP & LOOP
 // ============================================================================
 void setup() {
     Serial.begin(115200);
@@ -74,34 +69,28 @@ void setup() {
     man.leds().red(false);
     man.leds().green(false);
 
-    // Inicializace motorů a externího MPU-6050/6500 přes I2C (gyro_mpu6050.h)
     movementAndGyroInit();
-
-    // Spuštění rychlého obousměrného UART1 bridge pro komunikaci s LiDAR ESP32
     UartBridge::init();
 
-    Serial.println("[READY] RBCX Motion Driver pripraven (UART1 slave rezim).");
-    Serial.println("  UART1 = 460800 Bd (RX=16, TX=17), ceka na handshake HI");
-    Serial.println("  LEFT  = Test 1000 mm rovne");
-    Serial.println("  UP    = Test otaceni (90 R -> 180 L -> 90 R)");
-    Serial.println("  DOWN  = Prekalibrovat drift gyroskopu v klidu");
+    Serial.printf("[READY] UART1 slave @ %lu Bd (RX=%d, TX=%d)\n",
+                  static_cast<unsigned long>(RobotUart::BAUD_RATE),
+                  RBCX_UART_RX_PIN, RBCX_UART_TX_PIN);
+    Serial.println("  LEFT = Test 1000 mm rovne");
+    Serial.println("  UP   = Test otaceni (90 R -> 180 L -> 90 R)");
+    Serial.println("  DOWN = Prekalibrovat gyro v klidu");
 }
 
 void loop() {
     UartBridge::tick();
 
     if (man.buttons().left() == 1) {
-        test_one_meter();
+        testOneMeter();
         delay(500);
-    }
-
-    if (man.buttons().up() == 1) {
-        test_turn_calibration();
+    } else if (man.buttons().up() == 1) {
+        testTurnCalibration();
         delay(500);
-    }
-
-    if (man.buttons().down() == 1) {
-        Serial.println("[GYRO] Spoustim prekalibraci driftu v klidu...");
+    } else if (man.buttons().down() == 1) {
+        Serial.println("[GYRO] Prekalibrace driftu v klidu...");
         gyroRequestCalibration();
         delay(500);
     }
