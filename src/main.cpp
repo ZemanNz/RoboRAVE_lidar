@@ -7,8 +7,8 @@
 #include "rbcx_link.h"
 
 // ============================================================
-//  LIDAR_SVICKY_27 - ESP32 Master (LiDAR + binární UART1 -> RBCX)
-//  Po handshake s RBCX automaticky spustí testovací sekvenci:
+//  LIDAR_SVICKY_27 - ESP32 Master (LiDAR + UART1 -> RBCX)
+//  Po připojení RBCX automaticky provede testovací sekvenci:
 //    1) 1000 mm rovně dopředu
 //    2) +90° doprava
 //    3) -180° doleva
@@ -43,7 +43,7 @@ static StaticMapTracker staticMap;
 static char rxLine[128];
 static int  rxIdx = 0;
 
-// ---- Kroky jednorázového UART testu (tabulka = na první pohled vidět co se děje) ----
+// ---- Testovací sekvence pro RBCX (přehledná tabulka kroků) ----
 struct TestStep {
     const char* label;
     uint32_t    delayBeforeMs;
@@ -51,43 +51,35 @@ struct TestStep {
 };
 
 static const TestStep TEST_STEPS[] = {
-    { "1/3 MV 1000 mm",       2000, []() -> uint16_t { rbcx.syncYaw(0.0f); return rbcx.moveStraight(1000.0f, 40.0f); } },
-    { "2/3 TR +90° doprava",   500, []() -> uint16_t { return rbcx.turnRelative(90.0f, 20.0f); } },
-    { "3/3 TR -180° doleva",   500, []() -> uint16_t { return rbcx.turnRelative(-180.0f, 20.0f); } },
+    { "1/3 MV 1000 mm",      2000, []() -> uint16_t { rbcx.setAngle(0.0f); return rbcx.moveStraight(1000.0f, 40.0f); } },
+    { "2/3 TR +90° doprava",  500, []() -> uint16_t { return rbcx.turnRelative(90.0f, 20.0f); } },
+    { "3/3 TR -180° doleva",  500, []() -> uint16_t { return rbcx.turnRelative(-180.0f, 20.0f); } },
 };
 constexpr size_t TEST_STEP_COUNT = sizeof(TEST_STEPS) / sizeof(TEST_STEPS[0]);
 
-static size_t   testIdx           = 0;
-static bool     testWaitHandshake = true;
-static bool     testWaitingDone   = false;
-static uint32_t testTimerMs       = 0;
-static uint16_t testCmdId         = 0;
+static size_t   testIdx         = 0;
+static bool     testWaitConn    = true;
+static bool     testWaitingDone = false;
+static uint32_t testTimerMs     = 0;
+static uint16_t testCmdId       = 0;
 
 static void startUartTest() {
     testIdx = 0;
-    testWaitHandshake = !rbcx.isConnected();
+    testWaitConn = !rbcx.isConnected();
     testWaitingDone = false;
     testTimerMs = millis();
     Serial.println(F("# [UART TEST] Test zarazen (1 m -> +90 R -> -180 L)"));
 }
 
 static void updateUartTest() {
-    RbcxErrorEvent err;
-    if (rbcx.consumeError(err)) {
-        Serial.printf("# [UART TEST] CHYBA (id=%u, stav=%s): %s\n",
-                      err.cmdId,
-                      RobotUart::motionStateName(rbcx.getMotionState()),
-                      RobotUart::errorCodeName(err.code));
-    }
-
     if (testIdx >= TEST_STEP_COUNT) return;
 
-    // 1. Čekání na handshake READY z RBCX
-    if (testWaitHandshake) {
+    // 1. Čekání na první stavový paket z RBCX
+    if (testWaitConn) {
         if (!rbcx.isConnected()) return;
-        testWaitHandshake = false;
+        testWaitConn = false;
         testTimerMs = millis();
-        Serial.printf("# [UART TEST] Handshake OK (gyro_ok=%d). Startuji za 2 s...\n",
+        Serial.printf("# [UART TEST] RBCX pripojeno (gyro_ok=%d). Startuji za 2 s...\n",
                       rbcx.isGyroOk() ? 1 : 0);
         return;
     }
@@ -101,11 +93,16 @@ static void updateUartTest() {
         return;
     }
 
-    // 3. Čekání na DONE od RBCX
-    RbcxDoneEvent done;
-    if (rbcx.consumeDone(done) && done.cmdId == testCmdId) {
+    // 3. Čekání na dokončení (nebo chybu) od RBCX
+    if (rbcx.isError(testCmdId)) {
+        Serial.printf("# [UART TEST] %s CHYBA (id=%u)\n", TEST_STEPS[testIdx].label, testCmdId);
+        testIdx = TEST_STEP_COUNT;
+        return;
+    }
+
+    if (rbcx.isDone(testCmdId)) {
         Serial.printf("# [UART TEST] %s DONE: dist=%.1f mm, yaw=%.2f°\n",
-                      TEST_STEPS[testIdx].label, done.distMm, done.yawDeg);
+                      TEST_STEPS[testIdx].label, rbcx.getDistMm(), rbcx.getYawDeg());
         testWaitingDone = false;
         testTimerMs = millis();
         if (++testIdx >= TEST_STEP_COUNT) {
@@ -159,7 +156,7 @@ void setup() {
     rbcx.init();
 
     Serial.println(F("# [INIT] Kybernoid 27 - ESP32 Master + RBCX UART1 (RX=16, TX=17 @ 460800 Bd)"));
-    Serial.println(F("# [UART TEST] Cekam na handshake READY z RBCX... (opakovat: posli TEST)"));
+    Serial.println(F("# [UART TEST] Cekam na data z RBCX... (opakovat: posli TEST)"));
 }
 
 void loop() {
