@@ -8,8 +8,9 @@
 
 // ============================================================================
 //  LIDAR_SVICKY_27 — Hlavní ESP32 (LiDAR + jednoduchý UART do RBCX)
-//  Po připojení RBCX provede test: 1000 mm rovně -> +90° doprava -> -180° doleva
-//  Zopakování testu: pošli přes USB Serial "TEST".
+//  - Serial  (USB,  921600 Bd)  <-> PC (simulátor sim_viz.py / příkaz TEST)
+//  - Serial2 (RX13, 230400 Bd)  <-- LiDAR Waveshare D200
+//  - Serial1 (RX16/TX17, 460800 Bd) <-> RBCX (dvě struktury: Prikaz / Stav)
 // ============================================================================
 
 #define LIDAR_RX_PIN 13
@@ -41,8 +42,11 @@ static StavPacket stav;
 static uint32_t   posledniStavMs = 0;
 static uint16_t   dalsiId        = 1;
 
-static bool     rbcxPripojeno()    { return posledniStavMs > 0 && (millis() - posledniStavMs < 500); }
-static bool     rbcxHotovo(uint16_t id) { return stav.posledniId == id && stav.hotovo; }
+static void aktualizujStavRbcx() {
+    while (prectiStav(Serial1, stav)) {
+        posledniStavMs = millis();
+    }
+}
 
 static uint16_t posliDoRbcx(uint8_t prikaz, float uhel = 0, float mm = 0, float rychlost = 0) {
     PrikazPacket pkt = {};
@@ -55,56 +59,62 @@ static uint16_t posliDoRbcx(uint8_t prikaz, float uhel = 0, float mm = 0, float 
     return pkt.id;
 }
 
-// ---- Jednoduchý test: 1 m -> +90° -> -180° ----
-static int      krokTestu   = 0;       // 0=čeká na RBCX, 1..3=pohyby, 99=hotovo
-static uint16_t aktivniId   = 0;
-static uint32_t casTestuMs  = 0;
-static bool     cekaNaRbcx  = false;
-
-static void spustTest() {
-    krokTestu = 0;
-    cekaNaRbcx = false;
-    casTestuMs = millis();
-    Serial.println("# [TEST] Pripraveno (1000 mm -> +90 -> -180)");
+static bool cekejNaRbcx(uint32_t timeoutMs) {
+    uint32_t t0 = millis();
+    while (millis() - t0 < timeoutMs) {
+        aktualizujStavRbcx();
+        if (posledniStavMs > 0) return true;
+        delay(10);
+    }
+    return false;
 }
 
-static void obsluzTest() {
-    if (krokTestu == 99) return;
+static bool cekejNaHotovo(uint16_t id, uint32_t timeoutMs = 15000) {
+    uint32_t t0 = millis();
+    while (millis() - t0 < timeoutMs) {
+        aktualizujStavRbcx();
+        if (stav.posledniId == id && stav.hotovo) {
+            Serial.printf("# [RBCX] Hotovo (id=%u, uhel=%.1f°, ujeto=%.0f mm)\n",
+                          id, stav.uhel, stav.ujetoMm);
+            return true;
+        }
+        delay(10);
+    }
+    Serial.printf("# [RBCX] Timeout na id=%u!\n", id);
+    return false;
+}
 
-    if (krokTestu == 0) {
-        if (!rbcxPripojeno()) return;
-        krokTestu = 1;
-        casTestuMs = millis();
-        Serial.printf("# [TEST] RBCX pripojeno (gyroOk=%d), start za 2 s...\n", stav.gyroOk);
+// Přehledné pomocné příkazy, které pošlou rozkaz a počkají na dokončení
+static void jedAPockej(float mm, float rychlost = 40) {
+    Serial.printf("# [TEST] Jed %.0f mm (rychlost %.0f %%)\n", mm, rychlost);
+    cekejNaHotovo(posliDoRbcx(CMD_JED_MM, 0, mm, rychlost));
+}
+
+static void otocAPockej(float stupne, float rychlost = 20) {
+    Serial.printf("# [TEST] Otoc se o %+.1f° (rychlost %.0f %%)\n", stupne, rychlost);
+    cekejNaHotovo(posliDoRbcx(CMD_OTOC_O, stupne, 0, rychlost));
+}
+
+static void spustTest() {
+    Serial.println("# [TEST] Cekam na pripojeni RBCX...");
+    if (!cekejNaRbcx(5000)) {
+        Serial.println("# [TEST] RBCX neodpovedelo (pokracuji jen s LiDARem).");
         return;
     }
 
-    if (cekaNaRbcx) {
-        if (!rbcxHotovo(aktivniId)) return;
-        Serial.printf("# [TEST] Krok %d hotovo (uhel=%.1f°, ujeto=%.0f mm)\n",
-                      krokTestu, stav.uhel, stav.ujetoMm);
-        cekaNaRbcx = false;
-        casTestuMs = millis();
-        krokTestu = (krokTestu < 3) ? (krokTestu + 1) : 99;
-        if (krokTestu == 99) Serial.println("# [TEST] HOTOVO!");
-        return;
-    }
+    Serial.printf("# [TEST] RBCX pripojeno (gyroOk=%d). Start za 2 s...\n", stav.gyroOk);
+    delay(2000);
 
-    uint32_t pauza = (krokTestu == 1) ? 2000 : 500;
-    if (millis() - casTestuMs < pauza) return;
+    // Tady je celá testovací jízda přehledně řádek po řádku:
+    posliDoRbcx(CMD_NULUJ_UHEL, 0);
+    delay(50);
+    jedAPockej(1000, 40);     // 1) 1 metr rovně dopředu
+    delay(500);
+    otocAPockej(90, 20);      // 2) +90° doprava
+    delay(500);
+    otocAPockej(-180, 20);    // 3) -180° doleva
 
-    if (krokTestu == 1) {
-        posliDoRbcx(CMD_NULUJ_UHEL, 0);
-        aktivniId = posliDoRbcx(CMD_JED_MM, 0, 1000, 40);
-        Serial.println("# [TEST] 1/3: Jed 1000 mm rovne");
-    } else if (krokTestu == 2) {
-        aktivniId = posliDoRbcx(CMD_OTOC_O, 90, 0, 20);
-        Serial.println("# [TEST] 2/3: Otoc se o +90° doprava");
-    } else if (krokTestu == 3) {
-        aktivniId = posliDoRbcx(CMD_OTOC_O, -180, 0, 20);
-        Serial.println("# [TEST] 3/3: Otoc se o -180° doleva");
-    }
-    cekaNaRbcx = true;
+    Serial.println("# [TEST] HOTOVO!");
 }
 
 // ---- Příjem textových příkazů z PC přes USB ----
@@ -135,12 +145,14 @@ void setup() {
 
     lidar.init();
     sim.begin();
-    spustTest();
     Serial.println("# [INIT] ESP32 pripravena (UART1 RX=16 TX=17 @ 460800 Bd)");
+
+    // Testovací sekvence rovnou po startu (zopakovat kdykoli: pošli "TEST")
+    spustTest();
 }
 
 void loop() {
-    // 1. LiDAR
+    // 1. LiDAR: příjem skenů a detekce svíček / stěn
     lidar.update(config);
     if (lidar.hasNewScan()) {
         int rawCount = lidar.getCompletedScan(scanPoints, MAX_LIDAR_POINTS);
@@ -152,13 +164,10 @@ void loop() {
         sim.setLiveTargets(staticTargets, targetCount, lidar.getScanFps(), staticMap.getTotalScans());
     }
 
-    // 2. Příjem stavu z RBCX (každých 40 ms)
-    while (prectiStav(Serial1, stav)) {
-        posledniStavMs = millis();
-    }
+    // 2. Průběžný příjem stavu z RBCX (každých 40 ms)
+    aktualizujStavRbcx();
 
-    // 3. PC příkazy, test a simulátor
+    // 3. Komunikace s PC (simulátor / příkaz TEST)
     obsluzPc();
-    obsluzTest();
     sim.sendIfNeeded(Serial);
 }
