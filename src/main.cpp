@@ -69,10 +69,28 @@ static bool cekejNaRbcx(uint32_t timeoutMs) {
     return false;
 }
 
+static bool rbcxPripojeno() {
+    return posledniStavMs > 0 && (millis() - posledniStavMs < 500);
+}
+
 static bool cekejNaHotovo(uint16_t id, uint32_t timeoutMs = 15000) {
     uint32_t t0 = millis();
     while (millis() - t0 < timeoutMs) {
         aktualizujStavRbcx();
+        // Během jízdy umožníme okamžitý příkaz "SIM STOP" z PC
+        while (Serial.available() > 0) {
+            if (Serial.peek() == 'S') {
+                String line = Serial.readStringUntil('\n');
+                line.trim();
+                if (line == "SIM STOP") {
+                    posliDoRbcx(CMD_STOP);
+                    sim.addLog("Nouzový STOP odeslán do RBCX!");
+                    return false;
+                }
+            } else {
+                break;
+            }
+        }
         if (stav.posledniId == id && stav.hotovo) {
             Serial.printf("# [RBCX] Hotovo (id=%u, uhel=%.1f°, ujeto=%.0f mm)\n",
                           id, stav.uhel, stav.ujetoMm);
@@ -82,6 +100,32 @@ static bool cekejNaHotovo(uint16_t id, uint32_t timeoutMs = 15000) {
     }
     Serial.printf("# [RBCX] Timeout na id=%u!\n", id);
     return false;
+}
+
+// Provede krok simulátoru i na fyzickém RBCX robotovi (vzdálenost * měřítko)
+static void provedAkciNaRobotovi(const Sim::Action& a) {
+    if (!sim.isRealEnabled()) return;
+    if (!rbcxPripojeno()) {
+        sim.addLog("POZOR: RBCX není připojeno – krok proveden jen virtuálně.");
+        return;
+    }
+
+    float realMm = a.distMm * sim.getScale();
+    uint16_t id = posliDoRbcx(a.cmd, a.angleDeg, realMm, a.speedPct);
+    bool ok = cekejNaHotovo(id);
+
+    char msg[120];
+    if (ok) {
+        if (a.cmd == CMD_OTOC_O)
+            snprintf(msg, sizeof(msg), "REAL OK: otočeno %+.1f° (gyro %.1f°).", a.angleDeg, stav.uhel);
+        else if (a.cmd == CMD_JED_MM)
+            snprintf(msg, sizeof(msg), "REAL OK: ujeto %.0f mm (cíl %.0f mm).", stav.ujetoMm, realMm);
+        else
+            snprintf(msg, sizeof(msg), "REAL OK: příkaz dokončen.");
+    } else {
+        snprintf(msg, sizeof(msg), "POZOR: REAL akce přerušena nebo timeout (id=%u).", id);
+    }
+    sim.addLog(msg);
 }
 
 // Přehledné pomocné příkazy, které pošlou rozkaz a počkají na dokončení
@@ -128,8 +172,20 @@ static void obsluzPc() {
         if (c == '\n') {
             rxLine[rxIdx] = '\0';
             rxIdx = 0;
-            if (strcmp(rxLine, "TEST") == 0) spustTest();
-            else if (sim.handleLine(rxLine)) staticMap.reset();
+            if (strcmp(rxLine, "TEST") == 0) {
+                spustTest();
+            } else if (strcmp(rxLine, "SIM STOP") == 0) {
+                posliDoRbcx(CMD_STOP);
+                sim.handleLine(rxLine);
+            } else if (sim.handleLine(rxLine)) {
+                staticMap.reset();
+            }
+
+            // Pokud simulátor vygeneroval krok pohybu, pošli ho rovnou i do RBCX (vzdálenost * scale)
+            Sim::Action a;
+            if (sim.takeAction(a)) {
+                provedAkciNaRobotovi(a);
+            }
         } else if (rxIdx < (int)sizeof(rxLine) - 1) {
             rxLine[rxIdx++] = c;
         } else {
@@ -146,9 +202,7 @@ void setup() {
     lidar.init();
     sim.begin();
     Serial.println("# [INIT] ESP32 pripravena (UART1 RX=16 TX=17 @ 460800 Bd)");
-
-    // Testovací sekvence rovnou po startu (zopakovat kdykoli: pošli "TEST")
-    spustTest();
+    Serial.println("# [INIT] Simulator + realny robot (vychozi meritko 0.5x). Test rucne: posli TEST");
 }
 
 void loop() {
@@ -166,6 +220,7 @@ void loop() {
 
     // 2. Průběžný příjem stavu z RBCX (každých 40 ms)
     aktualizujStavRbcx();
+    sim.setRbcxStatus(rbcxPripojeno(), stav.gyroOk, stav.uhel, stav.ujetoMm);
 
     // 3. Komunikace s PC (simulátor / příkaz TEST)
     obsluzPc();

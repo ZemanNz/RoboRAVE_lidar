@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <stdarg.h>
 #include "d200_types.h"
+#include "robot_uart_protocol.h"
 
 // ============================================================
 //  mission_sim.h
@@ -73,6 +74,14 @@ struct WorldCandle {
 struct WorldWall {
     int   candleId;      // ID svíčky, ke které stěna patří (0 = obecná)
     float x1, y1, x2, y2;
+};
+
+// Příkaz pro reálný podvozek RBCX vygenerovaný krokem simulátoru
+struct Action {
+    uint8_t cmd;
+    float   angleDeg;
+    float   distMm;
+    float   speedPct;
 };
 
 // ---------- Geometrické pomocníky ----------
@@ -175,11 +184,44 @@ public:
         else if (!strcmp(c, "CLEAR"))  { _candleCount = 0; _wallCount = 0; resetMission(); logf("Mapa svíček vymazána."); }
         else if (!strcmp(c, "DEMO"))   { loadDemoCandles(); resetMission(); logf("Načteny 4 demo svíčky se stěnami."); }
         else if (!strcmp(c, "RESETMAP")) { resetMap = true; logf("Statická mapa LiDARu resetována."); }
+        else if (!strcmp(c, "REAL") && n >= 2) {
+            _realEnabled = (atoi(tok[1]) != 0);
+            logf("Reálný robot RBCX: %s (měřítko %.2fx).", _realEnabled ? "ZAP" : "VYP", _scale);
+        }
+        else if (!strcmp(c, "SCALE") && n >= 2) {
+            float sc = atof(tok[1]);
+            _scale = constrain(sc, 0.1f, 2.0f);
+            logf("Měřítko vzdáleností nastaveno na %.2fx (1 m -> %.0f mm).", _scale, 1000.0f * _scale);
+        }
+        else if (!strcmp(c, "STOP"))   { _pendingAction = Action{}; logf("STOP poslán do RBCX!"); }
         else if (!strcmp(c, "PING"))   { /* vynutí odeslání stavu */ }
         else logf("Neznámý příkaz: %s", c);
 
         _dirty = true;
         return resetMap;
+    }
+
+    // --- Propojení s fyzickým robotem RBCX v main.cpp ---
+    bool  isRealEnabled() const { return _realEnabled; }
+    float getScale() const      { return _scale; }
+
+    bool takeAction(Action& out) {
+        if (_pendingAction.cmd == CMD_NIC) return false;
+        out = _pendingAction;
+        _pendingAction = Action{};
+        return true;
+    }
+
+    void setRbcxStatus(bool connected, bool gyroOk, float yawDeg, float distMm) {
+        _rbcxOk = connected;
+        _rbcxGyroOk = gyroOk;
+        _rbcxYaw = yawDeg;
+        _rbcxDist = distMm;
+    }
+
+    void addLog(const char* text) {
+        logf("%s", text);
+        _dirty = true;
     }
 
     void sendIfNeeded(Stream& out) {
@@ -229,6 +271,15 @@ private:
 
     bool _dirty = true;
     uint32_t _lastSendMs = 0;
+
+    // Propojení s reálným robotem RBCX (výchozí: poloviční vzdálenosti 0.5x!)
+    bool   _realEnabled = true;
+    float  _scale       = 0.5f;
+    Action _pendingAction = {CMD_NIC, 0.0f, 0.0f, 0.0f};
+    bool   _rbcxOk      = false;
+    bool   _rbcxGyroOk  = false;
+    float  _rbcxYaw     = 0.0f;
+    float  _rbcxDist    = 0.0f;
 
     void logf(const char* fmt, ...) {
         if (_logCount >= 10) return;
@@ -586,7 +637,8 @@ private:
         case State::TURN_TO_VIA: {
             float turn = angleDiff(bearingDeg(_pose.x, _pose.y, _viaX, _viaY), _pose.h);
             _pose.h = norm360(_pose.h + turn);
-            snprintf(_lastCmd, sizeof(_lastCmd), "TR,%u,%.1f,%.0f", ++_cmdId, turn, TURN_SPEED_PCT);
+            snprintf(_lastCmd, sizeof(_lastCmd), "OTOC %+.1f°", turn);
+            _pendingAction = {CMD_OTOC_O, turn, 0.0f, TURN_SPEED_PCT};
             logf("[%d] OTOČENÍ k objízdnému bodu VIA o %+.1f° → úhel %.1f°.", _stepNo, turn, _pose.h);
             _state = State::DRIVE_TO_VIA;
             break;
@@ -595,8 +647,9 @@ private:
             float d = hypotf(_viaX - _pose.x, _viaY - _pose.y);
             _pose.x = _viaX; _pose.y = _viaY;
             _hasVia = false;
-            snprintf(_lastCmd, sizeof(_lastCmd), "MV,%u,%.0f,%.0f", ++_cmdId, d, DRIVE_SPEED_PCT);
-            logf("[%d] OBJÍŽĎKA %.0f mm kolem stěny na bod VIA.", _stepNo, d);
+            snprintf(_lastCmd, sizeof(_lastCmd), "JED %.0f mm (real %.0f)", d, d * _scale);
+            _pendingAction = {CMD_JED_MM, 0.0f, d, DRIVE_SPEED_PCT};
+            logf("[%d] OBJÍŽĎKA %.0f mm (reálně %.0f mm) na bod VIA.", _stepNo, d, d * _scale);
             _state = State::TURN_TO_WP;
             break;
         }
@@ -605,7 +658,8 @@ private:
             waypointFor(_target, wx, wy);
             float turn = angleDiff(bearingDeg(_pose.x, _pose.y, wx, wy), _pose.h);
             _pose.h = norm360(_pose.h + turn);
-            snprintf(_lastCmd, sizeof(_lastCmd), "TR,%u,%.1f,%.0f", ++_cmdId, turn, TURN_SPEED_PCT);
+            snprintf(_lastCmd, sizeof(_lastCmd), "OTOC %+.1f°", turn);
+            _pendingAction = {CMD_OTOC_O, turn, 0.0f, TURN_SPEED_PCT};
             logf("[%d] OTOČENÍ na nájezdový bod šipky o %+.1f° → úhel %.1f°.", _stepNo, turn, _pose.h);
             _state = State::DRIVE_TO_WP;
             break;
@@ -615,8 +669,9 @@ private:
             waypointFor(_target, wx, wy);
             float d = hypotf(wx - _pose.x, wy - _pose.y);
             _pose.x = wx; _pose.y = wy;
-            snprintf(_lastCmd, sizeof(_lastCmd), "MV,%u,%.0f,%.0f", ++_cmdId, d, DRIVE_SPEED_PCT);
-            logf("[%d] JÍZDA %.0f mm na nájezdový bod šipky (38 cm před svíčkou).", _stepNo, d);
+            snprintf(_lastCmd, sizeof(_lastCmd), "JED %.0f mm (real %.0f)", d, d * _scale);
+            _pendingAction = {CMD_JED_MM, 0.0f, d, DRIVE_SPEED_PCT};
+            logf("[%d] JÍZDA %.0f mm (reálně %.0f mm) na šipku (38 cm).", _stepNo, d, d * _scale);
             _state = State::TURN_TO_CANDLE;
             break;
         }
@@ -624,7 +679,8 @@ private:
             const WorldCandle& c = _candles[_target];
             float turn = angleDiff(bearingDeg(_pose.x, _pose.y, c.x, c.y), _pose.h);
             _pose.h = norm360(_pose.h + turn);
-            snprintf(_lastCmd, sizeof(_lastCmd), "TR,%u,%.1f,%.0f", ++_cmdId, turn, TURN_SPEED_PCT);
+            snprintf(_lastCmd, sizeof(_lastCmd), "OTOC %+.1f°", turn);
+            _pendingAction = {CMD_OTOC_O, turn, 0.0f, TURN_SPEED_PCT};
             logf("[%d] NATOČENÍ po šipce na svíčku #%d o %+.1f°.", _stepNo, c.id, turn);
             _state = State::APPROACH_CANDLE;
             break;
@@ -634,16 +690,18 @@ private:
             extinguishPointFor(_target, ex, ey);
             float d = hypotf(ex - _pose.x, ey - _pose.y);
             _pose.x = ex; _pose.y = ey;
-            snprintf(_lastCmd, sizeof(_lastCmd), "MV,%u,%.0f,%.0f", ++_cmdId, d, APPROACH_SPEED_PCT);
-            logf("[%d] DOJEZD po šipce %.0f mm dovnitř kruhu (20 cm před svíčkou).", _stepNo, d);
+            snprintf(_lastCmd, sizeof(_lastCmd), "JED %.0f mm (real %.0f)", d, d * _scale);
+            _pendingAction = {CMD_JED_MM, 0.0f, d, APPROACH_SPEED_PCT};
+            logf("[%d] DOJEZD %.0f mm (reálně %.0f mm) dovnitř kruhu (20 cm).", _stepNo, d, d * _scale);
             _state = State::EXTINGUISH;
             break;
         }
         case State::EXTINGUISH: {
             WorldCandle& c = _candles[_target];
             c.extinguished = true;
-            snprintf(_lastCmd, sizeof(_lastCmd), "EX,%u,%lu", ++_cmdId, (unsigned long)EXTINGUISH_MS);
-            logf("[%d] HAŠENÍ svíčky #%d (RBCX: větrák + kývání ±8°). Zhasnuto %d/%d.",
+            snprintf(_lastCmd, sizeof(_lastCmd), "HASIT");
+            _pendingAction = {CMD_HASIT, 0.0f, 0.0f, 0.0f};
+            logf("[%d] HAŠENÍ svíčky #%d (RBCX kývání ±8°). Zhasnuto %d/%d.",
                  _stepNo, c.id, _candleCount - remaining(), _candleCount);
             _state = State::BACK_OFF;
             break;
@@ -652,15 +710,18 @@ private:
             float h = _pose.h * (float)M_PI / 180.0f;
             _pose.x -= sinf(h) * BACKOFF_MM;
             _pose.y -= cosf(h) * BACKOFF_MM;
-            snprintf(_lastCmd, sizeof(_lastCmd), "MV,%u,%.0f,%.0f", ++_cmdId, -BACKOFF_MM, DRIVE_SPEED_PCT);
+            snprintf(_lastCmd, sizeof(_lastCmd), "JED -%.0f mm (real -%.0f)", BACKOFF_MM, BACKOFF_MM * _scale);
+            _pendingAction = {CMD_JED_MM, 0.0f, -BACKOFF_MM, DRIVE_SPEED_PCT};
             _target = -1;
             _hasVia = false;
             if (remaining() > 0) {
                 _state = State::READY;
-                logf("[%d] COUVNUTÍ o %.0f mm ven z kruhu. Zbývající svíčky: %d.", _stepNo, BACKOFF_MM, remaining());
+                logf("[%d] COUVNUTÍ o %.0f mm (reálně %.0f mm). Zbývající svíčky: %d.",
+                     _stepNo, BACKOFF_MM, BACKOFF_MM * _scale, remaining());
             } else {
                 _state = State::DONE;
-                logf("[%d] COUVNUTÍ o %.0f mm. Všechny svíčky zhasnuty – MISE HOTOVÁ!", _stepNo, BACKOFF_MM);
+                logf("[%d] COUVNUTÍ o %.0f mm (reálně %.0f mm). Všechny svíčky zhasnuty – MISE HOTOVÁ!",
+                     _stepNo, BACKOFF_MM, BACKOFF_MM * _scale);
             }
             break;
         }
@@ -742,8 +803,10 @@ private:
                 out.print(buf);
             }
         }
-        snprintf(buf, sizeof(buf), "],\"fps\":%.1f,\"scans\":%lu,\"field\":[%.0f,%.0f]}",
-                 _lidarFps, (unsigned long)_lidarScans, FIELD_W_MM, FIELD_H_MM);
+        snprintf(buf, sizeof(buf),
+                 "],\"fps\":%.1f,\"scans\":%lu,\"field\":[%.0f,%.0f],\"real\":%d,\"scale\":%.2f,\"rbcx\":%d,\"rgyro\":%d,\"ryaw\":%.1f,\"rdist\":%.0f}",
+                 _lidarFps, (unsigned long)_lidarScans, FIELD_W_MM, FIELD_H_MM,
+                 _realEnabled ? 1 : 0, _scale, _rbcxOk ? 1 : 0, _rbcxGyroOk ? 1 : 0, _rbcxYaw, _rbcxDist);
         out.println(buf);
     }
 };

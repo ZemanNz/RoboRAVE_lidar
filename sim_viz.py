@@ -493,8 +493,8 @@ class LocalMissionSim:
             self.load_demo()
             self.reset_mission()
             self._log("Načteny 4 demo svíčky se stěnami.")
-        elif c in ("MODE", "SNAP", "RESETMAP"):
-            self._log("LiDAR / SNAPSHOT vyžaduje přepnutí na ZDROJ: ESP32 (klávesa L).")
+        elif c in ("MODE", "SNAP", "RESETMAP", "REAL", "SCALE", "STOP"):
+            self._log("Ovládání reálného robota / LiDARu vyžaduje ZDROJ: ESP32 (klávesa L).")
 
     def pop_logs(self):
         out = self.logs
@@ -576,6 +576,7 @@ class SimViz:
         self.last_auto = 0.0
         self.place_mode = False
         self.add_type = 1  # výchozí typ nové svíčky: 1 stěna (0=volná, 1=1 stěna, 2=L-roh)
+        self.waiting_real = False
         self.rx_buf = b""
 
         self.field_w_mm, self.field_h_mm = 2400.0, 3500.0
@@ -611,12 +612,18 @@ class SimViz:
         self.btn_type = Button((x, y, half, 44), "NOVÁ: 1 STĚNA", None, "1/2/3 • kolečko=otoč")
         self.btn_demo = Button((x + half + 10, y, half, 44), "DEMO SVÍČKY", "SIM DEMO", "s stěnami")
         y += 52
-        self.btn_source = Button((x, y, half, 44), "ZDROJ: PC", None, "L")
-        self.btn_clear = Button((x + half + 10, y, half, 44), "SMAZAT SVÍČKY", "SIM CLEAR", "")
+        self.btn_source = Button((x, y, half, 42), "ZDROJ: PC", None, "L")
+        self.btn_clear = Button((x + half + 10, y, half, 42), "SMAZAT SVÍČKY", "SIM CLEAR", "")
+        y += 50
+        third = (w - 20) // 3
+        self.btn_real = Button((x, y, third, 42), "ROBOT: ZAP", None, "B")
+        self.btn_scale = Button((x + third + 10, y, third, 42), "MĚŘÍTKO: 0.5×", None, "K")
+        self.btn_stop = Button((x + 2 * (third + 10), y, third, 42), "STOP", "SIM STOP", "X")
         self.buttons = [self.btn_step, self.btn_auto, self.btn_reset, self.btn_mode, self.btn_snap,
                         self.btn_place, self.btn_aim, self.btn_type, self.btn_demo,
-                        self.btn_source, self.btn_clear]
-        self.panel_info_y = y + 56
+                        self.btn_source, self.btn_clear,
+                        self.btn_real, self.btn_scale, self.btn_stop]
+        self.panel_info_y = y + 54
 
     def sync_local(self):
         for txt in self.local_sim.pop_logs():
@@ -698,6 +705,7 @@ class SimViz:
         prev = self.state
         self.state = st
         self.last_rx = time.time()
+        self.waiting_real = False
         if "field" in st:
             fw, fh = st["field"]
             if (fw, fh) != (self.field_w_mm, self.field_h_mm):
@@ -932,6 +940,12 @@ class SimViz:
         self.btn_type.label = f"NOVÁ: {TYPE_CZ[self.add_type].upper()}"
         self.btn_source.label = "ZDROJ: PC" if self.local_mode else "ZDROJ: ESP32"
         self.btn_source.active = self.local_mode
+        real_on = bool(st and st.get("real", 0))
+        scale_val = st.get("scale", 0.5) if st else 0.5
+        self.btn_real.label = f"ROBOT: {'ZAP' if real_on else 'VYP'}"
+        self.btn_real.active = real_on and not self.local_mode
+        self.btn_scale.label = f"MĚŘ.: {scale_val:.1f}×"
+        self.btn_scale.active = abs(scale_val - 0.5) < 0.05
         if st:
             self.btn_step.label = "▶  " + st.get("next", "DALŠÍ KROK").upper()
         for b in self.buttons:
@@ -948,6 +962,11 @@ class SimViz:
             ]
             if mode == "LIDAR":
                 rows.append(("LiDAR", f"{st.get('fps', 0):.1f} Hz, skenů {st.get('scans', 0)}, vidí {len(st.get('live', []))} svíček"))
+            if not self.local_mode:
+                if st.get("rbcx", 0):
+                    rows.append(("RBCX", f"OK | gyro={st.get('ryaw', 0):.1f}° | ujeto={st.get('rdist', 0):.0f} mm"))
+                else:
+                    rows.append(("RBCX", "odpojeno (krok jen virtuálně)"))
             for k, v in rows:
                 self.scr.blit(self.f.render(k + ":", True, DIM), (20, y))
                 self.scr.blit(self.f_b.render(v, True, TEXT), (120, y))
@@ -991,6 +1010,16 @@ class SimViz:
             self.trail = []
         elif b is self.btn_source:
             self.toggle_source()
+        elif b is self.btn_real:
+            real_on = bool(self.state and self.state.get("real", 0))
+            self.send(f"SIM REAL {0 if real_on else 1}")
+        elif b is self.btn_scale:
+            sc = self.state.get("scale", 0.5) if self.state else 0.5
+            self.send(f"SIM SCALE {1.0 if sc < 0.75 else 0.5:.1f}")
+        elif b is self.btn_stop:
+            self.auto = False
+            self.waiting_real = False
+            self.send("SIM STOP")
         elif b is self.btn_type:
             self.add_type = (self.add_type + 1) % 3
         elif b is self.btn_place:
@@ -1059,6 +1088,12 @@ class SimViz:
                         self.send("SIM ROT 5")
                     elif k == pygame.K_l:
                         self.toggle_source()
+                    elif k == pygame.K_b:
+                        self.press(self.btn_real)
+                    elif k == pygame.K_k:
+                        self.press(self.btn_scale)
+                    elif k == pygame.K_x:
+                        self.press(self.btn_stop)
                     elif k == pygame.K_1:
                         self.add_type = 0
                     elif k == pygame.K_2:
@@ -1072,8 +1107,10 @@ class SimViz:
             if not self.local_mode:
                 self.read_serial()
             now = time.time()
-            if self.auto and now - self.last_auto >= self.auto_period:
+            if self.auto and not self.waiting_real and now - self.last_auto >= self.auto_period:
                 self.last_auto = now
+                if not self.local_mode and self.state and self.state.get("real", 0) and self.state.get("rbcx", 0):
+                    self.waiting_real = True
                 self.send("SIM STEP")
             if not self.local_mode and self.ser and self.state is None and now - last_ping > 1.0:
                 last_ping = now
