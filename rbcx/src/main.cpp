@@ -4,61 +4,130 @@
 auto& man = rb::Manager::get();
 
 #include "robot_pohyb.h"
-#include "uart_bridge.h"
-
-constexpr float SPEED_TURN = 20.0f;
+#include "robot_uart_protocol.h"
 
 // ============================================================================
-//  TEST OTÁČENÍ (tlačítko UP): +90° R -> -180° L -> +90° R (návrat na 0°)
+//  RBCX — Jednoduchý pohybový driver (přes 2 struktury z robot_uart_protocol.h)
+//  - Core 0 task: čte PrikazPacket a každých 40 ms posílá StavPacket
+//  - loop():      provádí pohybové příkazy (otoč, jeď, hašení, kalibrace)
+//  - Tlačítka:    LEFT = 1 m rovně | UP = 90 R -> 180 L -> 90 R | DOWN = kalibrace
 // ============================================================================
-void testTurnCalibration() {
-    struct TurnStep { const char* label; float targetDeg; int dir; uint32_t pauseMs; };
-    static const TurnStep steps[] = {
-        { "+90° DOPRAVA",  90.0f, +1, 1500 },
-        { "-180° DOLEVA", 270.0f, -1, 1500 },
-        { "+90° DOPRAVA",   0.0f, +1,  500 },
-    };
 
+static PrikazPacket cekajiciPrikaz;
+static volatile bool     maPrikaz   = false;
+static volatile uint16_t posledniId = 0;
+static volatile bool     hotovo     = true;
+
+// Odešle aktuální stav robota do LiDAR ESP32
+static void posliStav() {
+    StavPacket s = {};
+    s.posledniId = posledniId;
+    s.hotovo     = hotovo;
+    s.gyroOk     = getGyroState().initialized;
+    s.uhel       = gyroGetAngle360();
+    s.ujetoMm    = motionLastDistMm();
+    s.btnUp      = man.buttons().up();
+    s.btnDown    = man.buttons().down();
+    s.btnLeft    = man.buttons().left();
+    s.btnRight   = man.buttons().right();
+    odesliStav(Serial1, s);
+}
+
+// Task na Core 0: příjem příkazů + pravidelné posílání stavu (25 Hz)
+static void taskUart(void*) {
+    PrikazPacket rx;
+    uint32_t posledniTxMs = millis();
+
+    while (true) {
+        if (prectiPrikaz(Serial1, rx)) {
+            if (rx.prikaz == CMD_STOP) {
+                requestMotionAbort();
+                stopMotors();
+                maPrikaz   = false;
+                posledniId = rx.id;
+                hotovo     = true;
+            } else if (rx.prikaz == CMD_NULUJ_UHEL) {
+                gyroSetAngle(rx.uhel);
+                posledniId = rx.id;
+                hotovo     = true;
+            } else if (rx.prikaz != CMD_NIC && hotovo) {
+                cekajiciPrikaz = rx;
+                posledniId     = rx.id;
+                hotovo         = false;
+                maPrikaz       = true;
+            }
+        }
+
+        if (millis() - posledniTxMs >= 40) {
+            posledniTxMs = millis();
+            posliStav();
+        }
+        vTaskDelay(pdMS_TO_TICKS(1));
+    }
+}
+
+// Provede jeden přijatý příkaz z LiDAR ESP32
+static void provedPrikaz(const PrikazPacket& p) {
     clearMotionAbort();
-    Serial.println("=== TEST OTACENI (90 R -> 180 L -> 90 R): START za 2 s ===");
-    gyroBlinkYellowWait(2000, 150);
-    man.leds().green(true);
-    gyroReset();
+    motionLastDistMm() = 0.0f;
 
-    Serial.printf("[TURN] Start: %.2f°\n", gyroGetAngle360());
-    for (const auto& s : steps) {
-        Serial.printf("[TURN] %s (cil %.1f°)\n", s.label, s.targetDeg);
-        turn_gyro(s.targetDeg, SPEED_TURN, 5000, s.dir);
-        delay(s.pauseMs);
-        Serial.printf("[TURN] Vysledek: %.2f° (chyba %+.2f°)\n",
-                      gyroGetAngle360(), gyroAngleDiff(s.targetDeg, gyroGetAngle()));
+    switch (p.prikaz) {
+    case CMD_OTOC_O:
+        turn_gyro(normalizeAngle360(gyroGetAngle360() + p.uhel), p.rychlost);
+        break;
+    case CMD_JED_MM:
+        move_straight_gyro(p.vzdalenostMm, p.rychlost, gyroGetAngle360());
+        break;
+    case CMD_HASIT: {
+        float stred = gyroGetAngle360();
+        for (int i = 0; i < 4 && !motionAbortFlag(); i++) {
+            float cil = stred + ((i % 2 == 0) ? -8.0f : 8.0f);
+            align_gyro(normalizeAngle360(cil), 4.5f, 450);
+        }
+        if (!motionAbortFlag()) align_gyro(stred, 4.5f, 500);
+        stopMotors();
+        break;
+    }
+    case CMD_KALIBRUJ:
+        stopMotors();
+        gyroRequestCalibration();
+        for (uint32_t t0 = millis(); millis() - t0 < 2000; delay(10)) {
+            if (!getGyroState().calibrateRequested && !getGyroState().isCalibrating) break;
+        }
+        break;
+    default:
+        break;
     }
 
-    Serial.println("=== TEST OTACENI: HOTOVO ===");
-    man.leds().green(false);
-    man.leds().yellow(true);
+    if (!motionAbortFlag()) {
+        posledniId = p.id;
+        hotovo = true;
+    }
 }
 
-// ============================================================================
-//  TEST 1000 mm ROVNĚ (tlačítko LEFT)
-// ============================================================================
-void testOneMeter() {
+// Lokální testovací tlačítka na desce RBCX
+static void testOtaceni() {
     clearMotionAbort();
-    Serial.println("=== TEST 1000 mm ROVNE: START za 2 s (pust robota!) ===");
     gyroBlinkYellowWait(2000, 150);
     man.leds().green(true);
     gyroReset();
-
-    forward_gyro(1000.0f, 45.0f, 0.0f);
-    Serial.printf("[1M] HOTOVO. Konecny uhel: %.2f°\n", gyroGetAngle360());
-
+    turn_gyro(90.0f,  20.0f, 5000, +1); delay(1500);
+    turn_gyro(270.0f, 20.0f, 5000, -1); delay(1500);
+    turn_gyro(0.0f,   20.0f, 5000, +1); delay(500);
     man.leds().green(false);
     man.leds().yellow(true);
 }
 
-// ============================================================================
-//  SETUP & LOOP
-// ============================================================================
+static void testMetr() {
+    clearMotionAbort();
+    gyroBlinkYellowWait(2000, 150);
+    man.leds().green(true);
+    gyroReset();
+    forward_gyro(1000.0f, 45.0f, 0.0f);
+    man.leds().green(false);
+    man.leds().yellow(true);
+}
+
 void setup() {
     Serial.begin(115200);
     delay(400);
@@ -70,30 +139,23 @@ void setup() {
     man.leds().green(false);
 
     movementAndGyroInit();
-    UartBridge::init();
 
-    Serial.printf("[READY] UART1 slave @ %lu Bd (RX=%d, TX=%d)\n",
-                  static_cast<unsigned long>(RobotUart::BAUD_RATE),
-                  RBCX_UART_RX_PIN, RBCX_UART_TX_PIN);
-    Serial.println("  LEFT = Test 1000 mm rovne");
-    Serial.println("  UP   = Test otaceni (90 R -> 180 L -> 90 R)");
-    Serial.println("  DOWN = Prekalibrovat gyro v klidu");
+    Serial1.begin(UART_BAUD, SERIAL_8N1, UART_RX_PIN, UART_TX_PIN);
+    xTaskCreatePinnedToCore(taskUart, "taskUart", 4096, nullptr, 2, nullptr, 0);
+
+    Serial.println("[READY] RBCX driver bezi (UART1 RX=16 TX=17 @ 460800 Bd)");
 }
 
 void loop() {
-    UartBridge::tick();
-
-    if (man.buttons().left() == 1) {
-        testOneMeter();
-        delay(500);
-    } else if (man.buttons().up() == 1) {
-        testTurnCalibration();
-        delay(500);
-    } else if (man.buttons().down() == 1) {
-        Serial.println("[GYRO] Prekalibrace driftu v klidu...");
-        gyroRequestCalibration();
-        delay(500);
+    if (maPrikaz) {
+        PrikazPacket p = cekajiciPrikaz;
+        maPrikaz = false;
+        provedPrikaz(p);
     }
+
+    if (man.buttons().left())      { testMetr();                 delay(500); }
+    else if (man.buttons().up())   { testOtaceni();              delay(500); }
+    else if (man.buttons().down()) { gyroRequestCalibration();   delay(500); }
 
     delay(10);
 }
