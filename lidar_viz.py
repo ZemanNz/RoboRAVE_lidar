@@ -72,15 +72,92 @@ PINK_MAIN    = (255, 70, 180)
 PINK_BG      = (65, 15, 45)
 PINK_LITE    = (255, 150, 215)
 
+import socket
+
+
+class TcpLinePort:
+    """Drop-in náhrada za serial.Serial pro bezdrátové TCP připojení přes ESP32 Wi-Fi AP."""
+    def __init__(self, host, port, timeout=3.0):
+        self.sock = socket.create_connection((host, port), timeout=timeout)
+        self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self.sock.setblocking(False)
+        self._buf = bytearray()
+        self.is_open = True
+
+    def _pump(self):
+        if not self.is_open:
+            return
+        try:
+            while True:
+                chunk = self.sock.recv(16384)
+                if not chunk:
+                    self.is_open = False
+                    break
+                self._buf.extend(chunk)
+        except BlockingIOError:
+            pass
+        except OSError:
+            self.is_open = False
+
+    @property
+    def in_waiting(self):
+        self._pump()
+        return len(self._buf)
+
+    def readline(self):
+        self._pump()
+        nl = self._buf.find(b"\n")
+        if nl < 0:
+            return b""
+        line = bytes(self._buf[:nl + 1])
+        del self._buf[:nl + 1]
+        return line
+
+    def reset_input_buffer(self):
+        self._pump()
+        self._buf.clear()
+
+    def write(self, data):
+        if not self.is_open:
+            raise OSError("TCP odpojeno")
+        self.sock.sendall(data)
+        return len(data)
+
+    def flush(self):
+        pass
+
+    def close(self):
+        self.is_open = False
+        try:
+            self.sock.close()
+        except Exception:
+            pass
+
+
+def get_wifi_target():
+    if "--wifi" not in sys.argv:
+        return None
+    idx = sys.argv.index("--wifi")
+    rest = [a for a in sys.argv[idx + 1:] if not a.startswith("-")]
+    host = rest[0] if len(rest) > 0 else "192.168.4.1"
+    port = int(rest[1]) if len(rest) > 1 else 3333
+    return host, port
+
+
 def get_serial_port():
-    if len(sys.argv) > 1: return sys.argv[1]
+    if "--wifi" in sys.argv:
+        h, p = get_wifi_target()
+        return f"wifi://{h}:{p}"
+    args = [a for a in sys.argv[1:] if not a.startswith("-")]
+    if len(args) > 0: return args[0]
     ports = list(list_ports.comports())
     for p in ports:
         if "USB" in p.device or "ACM" in p.device: return p.device
     return "/dev/ttyUSB0"
 
 def get_baudrate():
-    if len(sys.argv) > 2: return int(sys.argv[2])
+    args = [a for a in sys.argv[1:] if not a.startswith("-")]
+    if len(args) > 1 and not ("--wifi" in sys.argv): return int(args[1])
     return 921600
 
 def parse_box_list(raw_boxes):
@@ -1575,6 +1652,18 @@ class DualLidarVisualizer:
         self.send_cmd(f"INTENSITY {self.min_intensity}")
 
     def connect_serial(self):
+        wifi = get_wifi_target()
+        if wifi:
+            host, port = wifi
+            try:
+                print(f"[WIFI] Připojuji k {host}:{port}...")
+                self.ser = TcpLinePort(host, port, timeout=3.0)
+                self.ser.write(b"VIZ\n")
+                print("[WIFI] Připojeno!")
+            except Exception as e:
+                print(f"[WIFI CHYBA] {e}")
+                self.ser = None
+            return
         try:
             print(f"[SERIAL] Připojuji k {self.port} při {self.baud} baud...")
             self.ser = serial.Serial(self.port, self.baud, timeout=0.05)

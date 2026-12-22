@@ -7,6 +7,7 @@
 #    - PC:      lokální Python simulátor (zrcadlí mission_sim.h) bez nutnosti ESP32
 #
 #  Spuštění:  python3 sim_viz.py [/dev/ttyUSB0] [921600]
+#             python3 sim_viz.py --wifi [192.168.4.1] [3333]
 #             python3 sim_viz.py --local
 #
 #  Ovládání:
@@ -19,13 +20,13 @@
 #    Kolečko myši na svíčce = otočit stěnu/šipku o ±15°
 #    Pravý klik na svíčku = smazat svíčku
 # ============================================================
-import sys, json, math, time
+import sys, json, math, time, socket
 import pygame
 import serial
 from serial.tools import list_ports
 
-WIN_W, WIN_H = 1220, 960
-PANEL_W = 470
+WIN_W, WIN_H = 1280, 980
+PANEL_W = 520
 
 BG       = (18, 20, 24)
 PANEL_BG = (26, 29, 35)
@@ -55,6 +56,70 @@ STATE_CZ = {
     "DONE": "MISE HOTOVÁ",
 }
 TYPE_CZ = {0: "volná", 1: "1 stěna", 2: "L-roh"}
+
+
+def get_wifi_target():
+    if "--wifi" not in sys.argv:
+        return None
+    idx = sys.argv.index("--wifi")
+    rest = [a for a in sys.argv[idx + 1:] if not a.startswith("-")]
+    host = rest[0] if len(rest) > 0 else "192.168.4.1"
+    port = int(rest[1]) if len(rest) > 1 else 3333
+    return host, port
+
+
+class TcpLinePort:
+    """Drop-in náhrada za serial.Serial pro TCP připojení přes ESP32 Wi-Fi AP."""
+    def __init__(self, host, port, timeout=3.0):
+        self.host = host
+        self.port = port
+        self.sock = socket.create_connection((host, port), timeout=timeout)
+        self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self.sock.setblocking(False)
+        self._buf = bytearray()
+        self.is_open = True
+
+    def _pump(self):
+        if not self.is_open:
+            return
+        try:
+            while True:
+                chunk = self.sock.recv(16384)
+                if not chunk:
+                    self.is_open = False
+                    break
+                self._buf.extend(chunk)
+        except BlockingIOError:
+            pass
+        except OSError:
+            self.is_open = False
+
+    @property
+    def in_waiting(self):
+        self._pump()
+        return len(self._buf)
+
+    def read(self, n=1):
+        self._pump()
+        if not self._buf:
+            return b""
+        take = min(n, len(self._buf))
+        out = bytes(self._buf[:take])
+        del self._buf[:take]
+        return out
+
+    def write(self, data):
+        if not self.is_open:
+            raise OSError("TCP odpojeno")
+        self.sock.sendall(data)
+        return len(data)
+
+    def close(self):
+        self.is_open = False
+        try:
+            self.sock.close()
+        except Exception:
+            pass
 
 
 def get_serial_port():
@@ -582,7 +647,8 @@ class SimViz:
         self.field_w_mm, self.field_h_mm = 2400.0, 3500.0
         self.update_field_geometry()
 
-        self.port = get_serial_port()
+        self.wifi_target = get_wifi_target()
+        self.port = f"{self.wifi_target[0]}:{self.wifi_target[1]}" if self.wifi_target else get_serial_port()
         self.baud = get_baudrate()
         self.ser = None
         self.local_sim = LocalMissionSim()
@@ -649,8 +715,18 @@ class SimViz:
             self.add_log("Přepnuto na ZDROJ: LOKÁLNÍ (Python bez ESP32).", YELLOW)
             self.sync_local()
 
-    # ---------------- Serial ----------------
+    # ---------------- Serial / Wi-Fi TCP ----------------
     def open_serial(self):
+        if self.wifi_target:
+            host, port = self.wifi_target
+            try:
+                self.ser = TcpLinePort(host, port, timeout=3.0)
+                self.ser.write(b"SIM PING\n")
+                self.add_log(f"Připojeno přes Wi-Fi k {host}:{port}", GREEN)
+            except Exception as e:
+                self.ser = None
+                self.add_log(f"Nelze se připojit na Wi-Fi {host}:{port}: {e}", RED)
+            return
         try:
             self.ser = serial.Serial(self.port, self.baud, timeout=0)
             self.ser.write(b"SIM PING\n")  # Přepne ESP32 do režimu sim_viz.py
@@ -929,7 +1005,8 @@ class SimViz:
             ct = self.f_s.render("LOKÁLNÍ (Python / bez ESP32)", True, YELLOW)
         else:
             conn_ok = self.ser is not None and (time.time() - self.last_rx) < 1.5
-            ct = self.f_s.render(f"ESP32 {'online' if conn_ok else 'offline'}  ({self.port})", True, GREEN if conn_ok else RED)
+            link_tag = "Wi-Fi" if self.wifi_target else "USB"
+            ct = self.f_s.render(f"ESP32 {link_tag} {'online' if conn_ok else 'offline'}  ({self.port})", True, GREEN if conn_ok else RED)
         self.scr.blit(ct, (PANEL_W - ct.get_width() - 20, 26))
 
         st = self.state
@@ -985,9 +1062,9 @@ class SimViz:
         src_name = "Python" if self.local_mode else "ESP32"
         self.scr.blit(self.f_b.render(f"Průběh mise ({src_name}):", True, ACCENT), (20, y))
         y += 22
-        radar_h = 286
+        radar_h = 330
         radar_top = WIN_H - radar_h - 10
-        log_h = max(90, radar_top - y - 10)
+        log_h = max(84, radar_top - y - 10)
         log_area = pygame.Rect(16, y, PANEL_W - 32, log_h)
         pygame.draw.rect(self.scr, (16, 18, 22), log_area, border_radius=6)
         lines = []
@@ -1003,77 +1080,143 @@ class SimViz:
             self.scr.blit(self.f_s.render(wl, True, col), (log_area.left + 64, ly))
             ly += 17
 
-        # Živý mini-radar vlevo dole (pohled z LiDARu v souřadnicích robota)
-        self.draw_mini_lidar(pygame.Rect(16, radar_top, PANEL_W - 32, radar_h), st)
+        # Obdélníková kumulativní statická mapa z ESP32 (kotvy + svíčky + stěny + živé body)
+        self.draw_static_map_panel(pygame.Rect(16, radar_top, PANEL_W - 32, radar_h), st)
 
-    def draw_mini_lidar(self, rect, st):
-        pygame.draw.rect(self.scr, (12, 16, 20), rect, border_radius=8)
-        pygame.draw.rect(self.scr, (60, 75, 90), rect, 1, border_radius=8)
+    def draw_static_map_panel(self, rect, st):
+        pygame.draw.rect(self.scr, (14, 22, 18), rect, border_radius=8)
+        pygame.draw.rect(self.scr, (60, 82, 72), rect, 1, border_radius=8)
 
-        lrange = float(st.get("lrange", 2200.0)) if st else 2200.0
-        lfov = int(st.get("lfov", 180)) if st else 180
-        loff = float(st.get("loff", 180.0)) if st else 180.0
         fps = float(st.get("fps", 0.0)) if st else 0.0
+        sm_pose = st.get("sm_pose", [0.0, 0.0, 0.0, 0, 0, 0.0]) if st else [0.0, 0.0, 0.0, 0, 0, 0.0]
+        loc_x, loc_y, loc_deg = float(sm_pose[0]), float(sm_pose[1]), float(sm_pose[2])
+        anc_locked = bool(sm_pose[3]) if len(sm_pose) > 3 else False
+        anc_pairs = int(sm_pose[4]) if len(sm_pose) > 4 else 0
+        loc_conf = float(sm_pose[5]) if len(sm_pose) > 5 else 0.0
 
+        sm_cands = st.get("sm_cands", []) if st else []
+        sm_walls = st.get("sm_walls", []) if st else []
+        sm_anchors = st.get("sm_anchors", []) if st else []
+
+        # Pokud se statická mapa ještě ustaluje, zobrazíme předběžně živé TOP 4 cíle
+        using_static = len(sm_cands) > 0
+        draw_cands = sm_cands if using_static else (st.get("lcands", []) if st else [])
+        draw_walls = sm_walls if using_static else (st.get("lwalls", []) if st else [])
+
+        status_txt = f"kotvy {'ZAMČ.' if anc_locked else 'čekají'} ({anc_pairs}) {int(loc_conf*100)}%"
         hdr = self.f_s.render(
-            f"LiDAR naživo ({lrange/1000.0:.1f} m | FoV {lfov}° | off {loff:.0f}° | {fps:.1f} Hz)",
-            True, ACCENT
+            f"STATICKÁ MAPA (ESP32) | {status_txt} | {fps:.1f} Hz",
+            True, ACCENT if anc_locked else YELLOW
         )
         self.scr.blit(hdr, (rect.left + 10, rect.top + 6))
 
-        cx = rect.centerx
-        cy = rect.top + 28 + (rect.height - 34) // 2
-        max_r = min(rect.width - 30, rect.height - 44) // 2
-        scale = max_r / max(500.0, lrange)
+        inner = pygame.Rect(rect.left + 8, rect.top + 26, rect.width - 16, rect.height - 34)
+        pygame.draw.rect(self.scr, (20, 34, 26), inner, border_radius=4)
+        pygame.draw.rect(self.scr, (48, 72, 58), inner, 1, border_radius=4)
 
-        # Kružnice vzdáleností
-        for dist_mm in (500, 1000, 1500, 2000, int(lrange)):
-            if dist_mm > lrange + 5:
-                continue
-            rpx = int(dist_mm * scale)
-            col = (55, 70, 80) if dist_mm < int(lrange) else (85, 110, 125)
-            pygame.draw.circle(self.scr, col, (cx, cy), rpx, 1)
+        # Automatické hranice obdélníkové mapy (v souřadnicích startu, 0,0 = start robota)
+        xs = [0.0, loc_x, -1000.0, 1000.0]
+        ys = [-200.0, loc_y, 2200.0]
+        for c in draw_cands:
+            xs.append(float(c[0])); ys.append(float(c[1]))
+        for a in sm_anchors:
+            xs.append(float(a[0])); ys.append(float(a[1]))
+        min_x, max_x = min(xs) - 250.0, max(xs) + 250.0
+        min_y, max_y = min(ys) - 200.0, max(ys) + 250.0
+        span_x = max(1200.0, max_x - min_x)
+        span_y = max(1200.0, max_y - min_y)
+        sc = min((inner.width - 16) / span_x, (inner.height - 16) / span_y)
+        mid_x = 0.5 * (min_x + max_x)
+        mid_y = 0.5 * (min_y + max_y)
 
-        # Zvýraznění FoV (předních 180° nebo celých 360°)
-        if lfov == 180:
-            pygame.draw.line(self.scr, (0, 130, 160), (cx - max_r, cy), (cx + max_r, cy), 1)
-            pygame.draw.arc(self.scr, ACCENT, (cx - max_r, cy - max_r, max_r * 2, max_r * 2), 0, math.pi, 2)
-        else:
-            pygame.draw.circle(self.scr, ACCENT, (cx, cy), max_r, 1)
+        def m2s(wx, wy):
+            return int(inner.centerx + (wx - mid_x) * sc), int(inner.centery - (wy - mid_y) * sc)
 
-        # Osy robota (0° = dopředu nahoru)
-        pygame.draw.line(self.scr, (40, 50, 58), (cx, cy - max_r), (cx, cy + max_r), 1)
-        self.scr.blit(self.f_s.render("0°", True, DIM), (cx - 8, cy - max_r - 1))
+        # Čtvercová mřížka po 500 mm
+        gx0 = int(math.floor(min_x / 500.0)) * 500
+        gx1 = int(math.ceil(max_x / 500.0)) * 500
+        gy0 = int(math.floor(min_y / 500.0)) * 500
+        gy1 = int(math.ceil(max_y / 500.0)) * 500
+        for gx in range(gx0, gx1 + 1, 500):
+            px, _ = m2s(gx, 0)
+            if inner.left < px < inner.right:
+                col = (52, 82, 66) if gx == 0 else (34, 54, 42)
+                pygame.draw.line(self.scr, col, (px, inner.top), (px, inner.bottom), 1)
+        for gy in range(gy0, gy1 + 1, 500):
+            _, py = m2s(0, gy)
+            if inner.top < py < inner.bottom:
+                col = (52, 82, 66) if gy == 0 else (34, 54, 42)
+                pygame.draw.line(self.scr, col, (inner.left, py), (inner.right, py), 1)
 
+        if self.local_mode:
+            msg = self.f_s.render("Režim PC (bez připojeného LiDARu)", True, DIM)
+            self.scr.blit(msg, msg.get_rect(center=inner.center))
+            return
+
+        # 1. Slabá síť zamčených kotev (RobotLocalizer)
+        if len(sm_anchors) >= 2:
+            anc_surf = pygame.Surface((inner.width, inner.height), pygame.SRCALPHA)
+            for i in range(len(sm_anchors)):
+                for j in range(i + 1, len(sm_anchors)):
+                    p1 = m2s(sm_anchors[i][0], sm_anchors[i][1])
+                    p2 = m2s(sm_anchors[j][0], sm_anchors[j][1])
+                    pygame.draw.line(anc_surf, (255, 210, 70, 55),
+                                     (p1[0] - inner.left, p1[1] - inner.top),
+                                     (p2[0] - inner.left, p2[1] - inner.top), 1)
+            self.scr.blit(anc_surf, inner.topleft)
+            for a in sm_anchors:
+                ap = m2s(a[0], a[1])
+                if inner.collidepoint(ap):
+                    pygame.draw.polygon(self.scr, (180, 150, 55),
+                                        [(ap[0], ap[1] - 4), (ap[0] + 4, ap[1]),
+                                         (ap[0], ap[1] + 4), (ap[0] - 4, ap[1])], 1)
+
+        # 2. Aktuální surové body z LiDARu transformované do světové statické mapy
         if st:
-            # Surové body z LiDARu (pár x, y v mm)
             raw = st.get("raw", [])
+            rad = math.radians(loc_deg)
+            cs, sn = math.cos(rad), math.sin(rad)
             for i in range(0, len(raw) - 1, 2):
-                px = int(cx + raw[i] * scale)
-                py = int(cy - raw[i + 1] * scale)
-                if rect.collidepoint(px, py):
+                lx, ly = float(raw[i]), float(raw[i + 1])
+                wx = loc_x + lx * cs + ly * sn
+                wy = loc_y - lx * sn + ly * cs
+                px, py = m2s(wx, wy)
+                if inner.collidepoint(px, py):
                     self.scr.blit(self._dot_surf(), (px - 2, py - 2))
 
-            # Detekované stěny v souřadnicích robota
-            for w in st.get("lwalls", []):
-                a = (int(cx + w[0] * scale), int(cy - w[1] * scale))
-                b = (int(cx + w[2] * scale), int(cy - w[3] * scale))
+        # 3. Stěny ze statické mapy
+        for w in draw_walls:
+            a = m2s(w[0], w[1])
+            b = m2s(w[2], w[3])
+            if inner.collidepoint(a) or inner.collidepoint(b):
                 pygame.draw.line(self.scr, WHITE, a, b, 3)
 
-            # Detekované svíčky v souřadnicích robota
-            for c in st.get("lcands", []):
-                px = int(cx + c[0] * scale)
-                py = int(cy - c[1] * scale)
-                pygame.draw.circle(self.scr, ORANGE, (px, py), 5)
-                pygame.draw.circle(self.scr, YELLOW, (px, py), 2)
+        # 4. Svíčky + nájezdové šipky ze statické mapy
+        for idx, c in enumerate(draw_cands):
+            cp = m2s(c[0], c[1])
+            if not inner.collidepoint(cp):
+                continue
+            if len(c) >= 5:
+                wp = m2s(c[3], c[4])
+                pygame.draw.line(self.scr, ACCENT, wp, cp, 2)
+                pygame.draw.circle(self.scr, ACCENT, wp, 3)
+            pygame.draw.circle(self.scr, ORANGE, cp, 6)
+            pygame.draw.circle(self.scr, YELLOW, cp, 2)
+            hits_txt = f" ({c[5]}×)" if len(c) >= 6 else ""
+            lbl = self.f_s.render(f"#{idx+1}{hits_txt}", True, TEXT)
+            self.scr.blit(lbl, (cp[0] + 7, cp[1] - 8))
 
-            if self.local_mode:
-                msg = self.f_s.render("Režim PC (bez připojeného LiDARu)", True, DIM)
-                self.scr.blit(msg, msg.get_rect(center=(cx, cy + max_r // 2)))
-
-        # Robot uprostřed mířící nahoru
-        pygame.draw.polygon(self.scr, YELLOW, [(cx, cy - 10), (cx - 6, cy + 7), (cx + 6, cy + 7)])
-        pygame.draw.circle(self.scr, ROBOT_C, (cx, cy), 4)
+        # 5. Start (0,0) a živá lokalizovaná poloha robota
+        sp = m2s(0.0, 0.0)
+        if inner.collidepoint(sp):
+            pygame.draw.circle(self.scr, (110, 125, 140), sp, 6, 1)
+        rp = m2s(loc_x, loc_y)
+        if inner.collidepoint(rp):
+            hr = math.radians(loc_deg)
+            fx, fy = math.sin(hr), -math.cos(hr)
+            pygame.draw.circle(self.scr, ROBOT_C, rp, 8)
+            pygame.draw.circle(self.scr, WHITE, rp, 8, 1)
+            pygame.draw.line(self.scr, YELLOW, rp, (int(rp[0] + fx * 15), int(rp[1] + fy * 15)), 2)
 
     def _dot_surf(self):
         if not hasattr(self, "_cached_dot"):

@@ -154,15 +154,25 @@ public:
         _lidarScans = scans;
     }
 
-    // ---------- Data z kumulativní statické mapy GlobalFieldMap (souřadnice startu) ----------
+    // ---------- Data z kumulativní statické mapy GlobalFieldMap + kotev RobotLocalizer ----------
     void setStaticMapTargets(const TargetDetail* t, int n, uint32_t mapUpdates,
-                             bool anchorsLocked, int anchorPairs, float locConf) {
+                             bool anchorsLocked, int anchorPairs, float locConf,
+                             float locX = 0.0f, float locY = 0.0f, float locDeg = 0.0f,
+                             const float* ancX = nullptr, const float* ancY = nullptr, int ancN = 0) {
         _staticCount = (n < MAX_CANDLES) ? n : MAX_CANDLES;
         for (int i = 0; i < _staticCount; i++) _staticMapTargets[i] = t[i];
         _staticMapUpdates = mapUpdates;
         _anchorsLocked = anchorsLocked;
         _anchorPairs = anchorPairs;
         _locConf = locConf;
+        _locX = locX;
+        _locY = locY;
+        _locDeg = locDeg;
+        _ancCount = (ancN > MAX_CANDLES) ? MAX_CANDLES : ancN;
+        for (int i = 0; i < _ancCount; i++) {
+            _ancX[i] = ancX ? ancX[i] : 0.0f;
+            _ancY[i] = ancY ? ancY[i] : 0.0f;
+        }
     }
 
     // Helper: nahradí stěny pro danou svíčku 'cid' novými ze statické mapy
@@ -413,6 +423,10 @@ private:
     bool _anchorsLocked = false;
     int _anchorPairs = 0;
     float _locConf = 0.0f;
+    float _locX = 0.0f, _locY = 0.0f, _locDeg = 0.0f;
+    float _ancX[MAX_CANDLES] = {0};
+    float _ancY[MAX_CANDLES] = {0};
+    int _ancCount = 0;
     float _lidarFps = 0.0f;
     uint32_t _lidarScans = 0;
 
@@ -1119,8 +1133,35 @@ private:
                 firstWall = false;
             }
         }
+        // Kumulativní statická mapa (GlobalFieldMap) + kotvy (RobotLocalizer) pro obdélníkovou mapku vlevo dole
+        out.print(F("],\"sm_cands\":["));
+        for (int i = 0; i < _staticCount; i++) {
+            snprintf(buf, sizeof(buf), "%s[%.0f,%.0f,%d,%.0f,%.0f,%d]", i ? "," : "",
+                     _staticMapTargets[i].candle_x, _staticMapTargets[i].candle_y,
+                     (int)_staticMapTargets[i].type,
+                     _staticMapTargets[i].waypoint_x, _staticMapTargets[i].waypoint_y,
+                     _staticMapTargets[i].hits);
+            out.print(buf);
+        }
+        out.print(F("],\"sm_walls\":["));
+        bool firstSmW = true;
+        for (int i = 0; i < _staticCount; i++) {
+            for (int w = 0; w < _staticMapTargets[i].wall_count; w++) {
+                snprintf(buf, sizeof(buf), "%s[%.0f,%.0f,%.0f,%.0f]", firstSmW ? "" : ",",
+                         _staticMapTargets[i].walls[w].x1, _staticMapTargets[i].walls[w].y1,
+                         _staticMapTargets[i].walls[w].x2, _staticMapTargets[i].walls[w].y2);
+                out.print(buf);
+                firstSmW = false;
+            }
+        }
+        out.print(F("],\"sm_anchors\":["));
+        for (int i = 0; i < _ancCount; i++) {
+            snprintf(buf, sizeof(buf), "%s[%.0f,%.0f]", i ? "," : "", _ancX[i], _ancY[i]);
+            out.print(buf);
+        }
         snprintf(buf, sizeof(buf),
-                 "],\"lrange\":%.0f,\"lfov\":%d,\"loff\":%.0f,\"fps\":%.1f,\"scans\":%lu,\"field\":[%.0f,%.0f],\"real\":%d,\"scale\":%.2f,\"rbcx\":%d,\"rgyro\":%d,\"ryaw\":%.1f,\"rdist\":%.0f}",
+                 "],\"sm_pose\":[%.0f,%.0f,%.1f,%d,%d,%.2f],\"lrange\":%.0f,\"lfov\":%d,\"loff\":%.0f,\"fps\":%.1f,\"scans\":%lu,\"field\":[%.0f,%.0f],\"real\":%d,\"scale\":%.2f,\"rbcx\":%d,\"rgyro\":%d,\"ryaw\":%.1f,\"rdist\":%.0f}",
+                 _locX, _locY, _locDeg, _anchorsLocked ? 1 : 0, _anchorPairs, _locConf,
                  _rawRangeMm, _rawFovLimited ? 180 : 360, _rawAngleOffset,
                  _lidarFps, (unsigned long)_lidarScans, FIELD_W_MM, FIELD_H_MM,
                  _realEnabled ? 1 : 0, _scale, _rbcxOk ? 1 : 0, _rbcxGyroOk ? 1 : 0, _rbcxYaw, _rbcxDist);

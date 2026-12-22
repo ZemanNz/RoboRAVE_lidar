@@ -1,4 +1,5 @@
 #include <Arduino.h>
+#include <WiFi.h>
 #include "d200_types.h"
 #include "d200_driver.h"
 #include "filter_pipeline.h"
@@ -22,6 +23,28 @@
 
 #define LIDAR_RX_PIN 13
 #define LIDAR_TX_PIN 10
+
+// Wi-Fi přístupový bod (bezdrátové připojení PC místo USB kabelu)
+static const char*    WIFI_AP_SSID = "Kybernoid27";
+static const char*    WIFI_AP_PASS = "12345678";
+static const uint16_t WIFI_TCP_PORT = 3333;
+static WiFiServer     wifiServer(WIFI_TCP_PORT);
+static WiFiClient     wifiClient;
+
+static Stream& pcVystup() {
+    if (wifiClient && wifiClient.connected()) return wifiClient;
+    return Serial;
+}
+
+static void obsluzWifiKlienta() {
+    if (wifiServer.hasClient()) {
+        WiFiClient novy = wifiServer.available();
+        if (wifiClient) wifiClient.stop();
+        wifiClient = novy;
+        wifiClient.setNoDelay(true);
+        Serial.println(F("# [WIFI] Klient pripojen na TCP 3333"));
+    }
+}
 
 D200Driver      lidar(Serial2, LIDAR_RX_PIN, LIDAR_TX_PIN);
 CommProtocol    comm(Serial);
@@ -49,6 +72,21 @@ static int              staticRoute[MAX_DETECTED_BOXES];
 static StaticMapTracker staticMap;
 static RobotLocalizer   fieldLoc;
 static GlobalFieldMap   fieldMap;
+
+static void aktualizujStatickouMapuVSim(int confirmedCount) {
+    float ax[MAX_DETECTED_BOXES] = {0}, ay[MAX_DETECTED_BOXES] = {0};
+    int an = fieldLoc.isLocked() ? fieldLoc.refCount() : 0;
+    for (int i = 0; i < an; i++) {
+        ax[i] = fieldLoc.refX(i);
+        ay[i] = fieldLoc.refY(i);
+    }
+    float lx = fieldLoc.isLocked() ? fieldLoc.robotX() : 0.0f;
+    float ly = fieldLoc.isLocked() ? fieldLoc.robotY() : 0.0f;
+    float ld = fieldLoc.isLocked() ? fieldLoc.robotDeg() : 0.0f;
+    sim.setStaticMapTargets(confirmedMapTargets, confirmedCount, fieldMap.totalUpdates(),
+                            fieldLoc.isLocked(), fieldLoc.anchorPairs(), fieldLoc.confidence(),
+                            lx, ly, ld, ax, ay, an);
+}
 
 static bool simMode = false;     // false = lidar_viz.py, true = sim_viz.py
 static bool autoFov = true;      // na startu 180°, po vyjetí do pole automaticky 360°
@@ -89,31 +127,38 @@ static bool cekejNaRbcx(uint32_t timeoutMs) {
     return false;
 }
 
+static bool zkontrolujStop(Stream& port) {
+    while (port.available() > 0) {
+        if (port.peek() == 'S') {
+            String line = port.readStringUntil('\n');
+            line.trim();
+            if (line == "SIM STOP") {
+                posliDoRbcx(CMD_STOP);
+                sim.addLog("Nouzový STOP odeslán do RBCX!");
+                return true;
+            }
+        } else {
+            break;
+        }
+    }
+    return false;
+}
+
 static bool cekejNaHotovo(uint16_t id, uint32_t timeoutMs = 15000) {
     uint32_t t0 = millis();
     while (millis() - t0 < timeoutMs) {
         aktualizujStavRbcx();
-        while (Serial.available() > 0) {
-            if (Serial.peek() == 'S') {
-                String line = Serial.readStringUntil('\n');
-                line.trim();
-                if (line == "SIM STOP") {
-                    posliDoRbcx(CMD_STOP);
-                    sim.addLog("Nouzový STOP odeslán do RBCX!");
-                    return false;
-                }
-            } else {
-                break;
-            }
-        }
+        obsluzWifiKlienta();
+        if (zkontrolujStop(Serial)) return false;
+        if (wifiClient && wifiClient.connected() && zkontrolujStop(wifiClient)) return false;
         if (stav.posledniId == id && stav.hotovo) {
-            Serial.printf("# [RBCX] Hotovo (id=%u, uhel=%.1f°, ujeto=%.0f mm)\n",
-                          id, stav.uhel, stav.ujetoMm);
+            pcVystup().printf("# [RBCX] Hotovo (id=%u, uhel=%.1f°, ujeto=%.0f mm)\n",
+                              id, stav.uhel, stav.ujetoMm);
             return true;
         }
         delay(10);
     }
-    Serial.printf("# [RBCX] Timeout na id=%u!\n", id);
+    pcVystup().printf("# [RBCX] Timeout na id=%u!\n", id);
     return false;
 }
 
@@ -148,15 +193,9 @@ static bool cekejNaPauzu(uint32_t ms) {
     while (millis() - t0 < ms) {
         lidar.update(config);
         aktualizujStavRbcx();
-        if (Serial.available() > 0 && Serial.peek() == 'S') {
-            String line = Serial.readStringUntil('\n');
-            line.trim();
-            if (line == "SIM STOP") {
-                posliDoRbcx(CMD_STOP);
-                sim.addLog("Nouzový STOP odeslán do RBCX!");
-                return false;
-            }
-        }
+        obsluzWifiKlienta();
+        if (zkontrolujStop(Serial)) return false;
+        if (wifiClient && wifiClient.connected() && zkontrolujStop(wifiClient)) return false;
         delay(2);
     }
     return true;
@@ -304,8 +343,7 @@ static void provedAkciNaRobotovi(const Sim::Action& a) {
             delay(2);
         }
         int cCnt = fieldMap.getConfirmed(confirmedMapTargets, MAX_DETECTED_BOXES, 3);
-        sim.setStaticMapTargets(confirmedMapTargets, cCnt, fieldMap.totalUpdates(),
-                                fieldLoc.isLocked(), fieldLoc.anchorPairs(), fieldLoc.confidence());
+        aktualizujStatickouMapuVSim(cCnt);
         bool anchorOk = fieldLoc.isLocked() && fieldLoc.confidence() >= 0.65f &&
                         fieldLoc.lastK() >= 3 && fieldLoc.lastErrorMm() < 75.0f;
         sim.syncFromStaticMap(anchorOk, fieldLoc.robotX(), fieldLoc.robotY(), fieldLoc.robotDeg(),
@@ -313,9 +351,11 @@ static void provedAkciNaRobotovi(const Sim::Action& a) {
     }
 }
 
-// ---- Příjem příkazů z PC (pro lidar_viz.py i sim_viz.py) ----
-static char rxLine[128];
-static int  rxIdx = 0;
+// ---- Příjem příkazů z PC (USB Serial i Wi-Fi TCP) ----
+static char rxLineUsb[128];
+static int  rxIdxUsb = 0;
+static char rxLineWifi[128];
+static int  rxIdxWifi = 0;
 
 static void zpracujRadekPc(char* line) {
     if (line[0] == '\0') return;
@@ -326,7 +366,7 @@ static void zpracujRadekPc(char* line) {
     }
     if (strcmp(line, "VIZ") == 0) {
         simMode = false;
-        Serial.println(F("# [MODE] Prepnut na plny stream (lidar_viz.py)"));
+        pcVystup().println(F("# [MODE] Prepnut na plny stream (lidar_viz.py)"));
         return;
     }
     if (strncmp(line, "SIM ", 4) == 0) {
@@ -373,19 +413,27 @@ static void zpracujRadekPc(char* line) {
     }
 }
 
-static void obsluzPc() {
-    while (Serial.available() > 0) {
-        char c = (char)Serial.read();
+static void obsluzPcStream(Stream& port, char* buf, int& idx) {
+    while (port.available() > 0) {
+        char c = (char)port.read();
         if (c == '\r') continue;
         if (c == '\n') {
-            rxLine[rxIdx] = '\0';
-            rxIdx = 0;
-            zpracujRadekPc(rxLine);
-        } else if (rxIdx < (int)sizeof(rxLine) - 1) {
-            rxLine[rxIdx++] = c;
+            buf[idx] = '\0';
+            idx = 0;
+            zpracujRadekPc(buf);
+        } else if (idx < 127) {
+            buf[idx++] = c;
         } else {
-            rxIdx = 0;
+            idx = 0;
         }
+    }
+}
+
+static void obsluzPc() {
+    obsluzWifiKlienta();
+    obsluzPcStream(Serial, rxLineUsb, rxIdxUsb);
+    if (wifiClient && wifiClient.connected()) {
+        obsluzPcStream(wifiClient, rxLineWifi, rxIdxWifi);
     }
 }
 
@@ -394,9 +442,17 @@ void setup() {
     Serial1.begin(UART_BAUD, SERIAL_8N1, UART_RX_PIN, UART_TX_PIN);
     delay(100);
 
+    // Wi-Fi AP pro bezdrátové připojení notebooku (192.168.4.1:3333)
+    WiFi.mode(WIFI_AP);
+    WiFi.softAP(WIFI_AP_SSID, WIFI_AP_PASS);
+    WiFi.setSleep(false);
+    wifiServer.begin();
+    wifiServer.setNoDelay(true);
+
     lidar.init();
     sim.begin();
-    Serial.println(F("# [INIT] Kybernoid 27 sjednoceny firmware (range=2200 mm, offset=183°, start FoV=180°, LiDAR approach)"));
+    Serial.printf("# [INIT] Kybernoid 27 | Wi-Fi AP '%s' (%s:%u) | range=2200 mm, offset=183°\n",
+                  WIFI_AP_SSID, WiFi.softAPIP().toString().c_str(), WIFI_TCP_PORT);
 }
 
 void loop() {
@@ -439,14 +495,14 @@ void loop() {
         }
         int confirmedCount = fieldMap.getConfirmed(confirmedMapTargets, MAX_DETECTED_BOXES, 5);
 
-        // Aktualizuj data pro sim_viz.py (mini-radar + odfiltrovaná statická mapa pro SNAPSHOT)
+        // Aktualizuj data pro sim_viz.py (obdélníková statická mapa + kotvy + surové body)
         sim.setLiveTargets(staticTargets, targetCount, lidar.getScanFps(), staticMap.getTotalScans());
-        sim.setStaticMapTargets(confirmedMapTargets, confirmedCount, fieldMap.totalUpdates(),
-                                fieldLoc.isLocked(), fieldLoc.anchorPairs(), fieldLoc.confidence());
+        aktualizujStatickouMapuVSim(confirmedCount);
         sim.setRawPreview(scanPoints, rawCount, config.max_range_mm, config.fov_limited, config.angle_offset_deg);
 
-        // Pokud je aktivní lidar_viz.py, pošli kompletní JSON rámec
+        // Pokud je aktivní lidar_viz.py, pošli kompletní JSON rámec (přes Wi-Fi nebo USB)
         if (!simMode) {
+            comm.setPort(pcVystup());
             LidarDiagnostics diag;
             diag.scan_fps     = lidar.getScanFps();
             diag.total_points = rawCount;
@@ -464,9 +520,9 @@ void loop() {
     aktualizujStavRbcx();
     sim.setRbcxStatus(rbcxPripojeno(), stav.gyroOk, stav.uhel, stav.ujetoMm);
 
-    // 3. Příkazy z PC a výstup pro sim_viz.py
+    // 3. Příkazy z PC (USB i Wi-Fi) a výstup pro sim_viz.py
     obsluzPc();
     if (simMode) {
-        sim.sendIfNeeded(Serial);
+        sim.sendIfNeeded(pcVystup());
     }
 }

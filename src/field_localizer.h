@@ -221,6 +221,8 @@ public:
 
     bool  isLocked() const     { return _locked; }
     int   refCount() const     { return _refCount; }
+    float refX(int i) const    { return (i >= 0 && i < _refCount) ? _refs[i].cx : 0.0f; }
+    float refY(int i) const    { return (i >= 0 && i < _refCount) ? _refs[i].cy : 0.0f; }
     int   anchorPairs() const  { return (_refCount * (_refCount - 1)) / 2; }
     float robotX() const       { return _robotX; }
     float robotY() const       { return _robotY; }
