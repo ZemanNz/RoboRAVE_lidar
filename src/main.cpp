@@ -266,12 +266,13 @@ static void provedAkciNaRobotovi(const Sim::Action& a) {
     }
     sim.addLog(msg);
 
-    // Po přejezdu v měřítku 1:1 načti 2 čerstvé klidové skeny a srovnej pozici podle kotev
-    if (ok && a.cmd == CMD_JED_MM && sim.getScale() >= 0.95f && fieldLoc.isLocked()) {
+    // Po každém přejezdu (např. dojezd na 38 cm šipku před svíčkou) v měřítku 1:1
+    // načti 3 čerstvé klidové skeny, aktualizuj statickou mapu (stěny i nové svíčky) a srovnej pozici z kotev
+    if (ok && a.cmd == CMD_JED_MM && sim.getScale() >= 0.95f) {
         int fresh = 0;
         uint32_t t0 = millis();
         if (lidar.hasNewScan()) lidar.getCompletedScan(scanPoints, MAX_LIDAR_POINTS);
-        while (fresh < 2 && millis() - t0 < 800) {
+        while (fresh < 3 && millis() - t0 < 1000) {
             lidar.update(config);
             aktualizujStavRbcx();
             if (lidar.hasNewScan()) {
@@ -284,22 +285,31 @@ static void provedAkciNaRobotovi(const Sim::Action& a) {
                 staticMap.getStaticTargets(staticTargets, tCnt, staticRoute, rCnt, 3);
                 const BoundingBox* lb = (sCnt >= 2) ? staticBoxes : detectedBoxes;
                 int lbc = (sCnt >= 2) ? sCnt : bCnt;
-                if (lbc >= 2) fieldLoc.estimatePose(lb, lbc);
-                if (fieldLoc.confidence() > 0.3f) {
-                    fieldMap.ingestTargets(staticTargets, tCnt,
-                                           fieldLoc.robotX(), fieldLoc.robotY(), fieldLoc.robotDeg());
+                if (fieldLoc.isLocked() && lbc >= 2) {
+                    fieldLoc.estimatePose(lb, lbc);
                 }
+
+                // Použij polohu z kotev (pokud je jistá), jinak odhad z odometrie/gyra
+                float rx = 0.0f, ry = 0.0f, rdeg = 0.0f;
+                if (fieldLoc.isLocked() && fieldLoc.confidence() > 0.35f) {
+                    rx = fieldLoc.robotX();
+                    ry = fieldLoc.robotY();
+                    rdeg = fieldLoc.robotDeg();
+                } else {
+                    sim.getPoseRelativeToStart(rx, ry, rdeg);
+                }
+                fieldMap.ingestTargets(staticTargets, tCnt, rx, ry, rdeg);
                 fresh++;
             }
             delay(2);
         }
-        int cCnt = fieldMap.getConfirmed(confirmedMapTargets, MAX_DETECTED_BOXES, 5);
+        int cCnt = fieldMap.getConfirmed(confirmedMapTargets, MAX_DETECTED_BOXES, 3);
         sim.setStaticMapTargets(confirmedMapTargets, cCnt, fieldMap.totalUpdates(),
                                 fieldLoc.isLocked(), fieldLoc.anchorPairs(), fieldLoc.confidence());
-        if (fieldLoc.confidence() >= 0.65f && fieldLoc.lastK() >= 3 && fieldLoc.lastErrorMm() < 75.0f) {
-            sim.syncFromAnchors(fieldLoc.robotX(), fieldLoc.robotY(), fieldLoc.robotDeg(),
-                                fieldLoc.lastK(), fieldLoc.lastErrorMm());
-        }
+        bool anchorOk = fieldLoc.isLocked() && fieldLoc.confidence() >= 0.65f &&
+                        fieldLoc.lastK() >= 3 && fieldLoc.lastErrorMm() < 75.0f;
+        sim.syncFromStaticMap(anchorOk, fieldLoc.robotX(), fieldLoc.robotY(), fieldLoc.robotDeg(),
+                              fieldLoc.lastK(), fieldLoc.lastErrorMm());
     }
 }
 

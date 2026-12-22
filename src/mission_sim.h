@@ -165,44 +165,114 @@ public:
         _locConf = locConf;
     }
 
-    // Dorovnání pozice robota podle kotev (RobotLocalizer) + zpřesnění nezhasnutých cílů z GlobalFieldMap
-    void syncFromAnchors(float locX, float locY, float locDeg, int kMatched, float errMm) {
-        if (_mode != Mode::LIDAR) return;
-        float wx, wy;
-        robotToWorld(_start, locX, locY, wx, wy);
-        float wh = norm360(_start.h + locDeg);
+    // Helper: nahradí stěny pro danou svíčku 'cid' novými ze statické mapy
+    void replaceWallsForCandle(int cid, const TargetDetail& src) {
+        int writeIdx = 0;
+        for (int i = 0; i < _wallCount; i++) {
+            if (_walls[i].candleId != cid) {
+                if (writeIdx != i) _walls[writeIdx] = _walls[i];
+                writeIdx++;
+            }
+        }
+        _wallCount = writeIdx;
 
-        float dPos = hypotf(wx - _pose.x, wy - _pose.y);
-        float dAng = fabsf(angleDiff(wh, _pose.h));
-        if (dPos <= 300.0f && dAng <= 35.0f && (dPos >= 15.0f || dAng >= 1.5f)) {
-            _pose.x = wx;
-            _pose.y = wy;
-            _pose.h = wh;
-            logf("KOTVY (%d cíle, chyba %.0f mm): pozice opravena o %.0f mm / %.1f°.",
-                 kMatched, errMm, dPos, dAng);
-            _dirty = true;
+        for (int w = 0; w < src.wall_count && _wallCount < MAX_WALLS; w++) {
+            WorldWall& ww = _walls[_wallCount++];
+            ww.candleId = cid;
+            robotToWorld(_start, src.walls[w].x1, src.walls[w].y1, ww.x1, ww.y1);
+            robotToWorld(_start, src.walls[w].x2, src.walls[w].y2, ww.x2, ww.y2);
+        }
+    }
+
+    // Aktualizace pozice robota (z kotev) + zpřesnění stěn/svíček a přidání nově objevených cílů za jízdy
+    void syncFromStaticMap(bool hasAnchorPose, float locX, float locY, float locDeg, int kMatched, float errMm) {
+        if (_mode != Mode::LIDAR) return;
+
+        if (hasAnchorPose) {
+            float wx, wy;
+            robotToWorld(_start, locX, locY, wx, wy);
+            float wh = norm360(_start.h + locDeg);
+
+            float dPos = hypotf(wx - _pose.x, wy - _pose.y);
+            float dAng = fabsf(angleDiff(wh, _pose.h));
+            if (dPos <= 300.0f && dAng <= 35.0f && (dPos >= 15.0f || dAng >= 1.5f)) {
+                _pose.x = wx;
+                _pose.y = wy;
+                _pose.h = wh;
+                logf("KOTVY (%d cíle, chyba %.0f mm): pozice opravena o %.0f mm / %.1f°.",
+                     kMatched, errMm, dPos, dAng);
+                _dirty = true;
+            }
         }
 
-        // Zpřesnění polohy nezhasnutých svíček z kumulativní statické mapy ("zblízka víme líp")
+        // 1. Zpřesnění existujících nezhasnutých svíček (včetně stěn a nájezdového bodu)
+        // 2. Automatické přidání nově objevených svíček z GlobalFieldMap (max 4, uvnitř pole)
         for (int s = 0; s < _staticCount; s++) {
+            const TargetDetail& st = _staticMapTargets[s];
             float cx, cy, wpx, wpy;
-            robotToWorld(_start, _staticMapTargets[s].candle_x, _staticMapTargets[s].candle_y, cx, cy);
-            robotToWorld(_start, _staticMapTargets[s].waypoint_x, _staticMapTargets[s].waypoint_y, wpx, wpy);
+            robotToWorld(_start, st.candle_x, st.candle_y, cx, cy);
+            robotToWorld(_start, st.waypoint_x, st.waypoint_y, wpx, wpy);
+
+            int matchIdx = -1;
+            float bestD = 260.0f;
             for (int c = 0; c < _candleCount; c++) {
-                if (_candles[c].extinguished) continue;
-                if (hypotf(_candles[c].x - cx, _candles[c].y - cy) < 220.0f) {
-                    _candles[c].x = cx;
-                    _candles[c].y = cy;
-                    if (_staticMapTargets[s].type != TARGET_SOLO) {
-                        _candles[c].wpx = wpx;
-                        _candles[c].wpy = wpy;
-                        _candles[c].fixedWp = true;
-                        _candles[c].type = _staticMapTargets[s].type;
+                float d = hypotf(_candles[c].x - cx, _candles[c].y - cy);
+                if (d < bestD) { bestD = d; matchIdx = c; }
+            }
+
+            if (matchIdx >= 0) {
+                WorldCandle& wc = _candles[matchIdx];
+                if (wc.extinguished) continue;
+                bool typeChanged = (wc.type != (int)st.type);
+                wc.x = cx;
+                wc.y = cy;
+                wc.type = st.type;
+                if (st.type != TARGET_SOLO) {
+                    wc.wpx = wpx;
+                    wc.wpy = wpy;
+                    wc.wallDeg = bearingDeg(cx, cy, wpx, wpy);
+                    wc.fixedWp = true;
+                } else {
+                    wc.fixedWp = false;
+                }
+                replaceWallsForCandle(wc.id, st);
+                if (typeChanged) {
+                    logf("MAPA AKTUALIZOVÁNA: svíčka #%d zpřesněna na %s (%d stěn).",
+                         wc.id, typeName(wc.type), st.wall_count);
+                }
+                _dirty = true;
+            } else if (_candleCount < MAX_CANDLES) {
+                // Nově objevená svíčka musí ležet uvnitř hřiště a >= 450 mm od všech známých
+                bool inField = (cx >= 50.0f && cx <= FIELD_W_MM - 50.0f &&
+                                cy >= 50.0f && cy <= FIELD_H_MM - 50.0f);
+                bool tooClose = false;
+                for (int c = 0; c < _candleCount; c++) {
+                    if (hypotf(_candles[c].x - cx, _candles[c].y - cy) < 450.0f) {
+                        tooClose = true;
+                        break;
                     }
-                    break;
+                }
+                if (inField && !tooClose) {
+                    float wdeg = bearingDeg(cx, cy, wpx, wpy);
+                    addCandleRaw(cx, cy, st.type, wdeg, st.type != TARGET_SOLO, wpx, wpy);
+                    replaceWallsForCandle(_candles[_candleCount - 1].id, st);
+                    logf("NOVÁ SVÍČKA #%d (%s) objevena za jízdy na (%.0f, %.0f) mm!",
+                         _candles[_candleCount - 1].id, typeName(st.type), cx, cy);
+                    _dirty = true;
                 }
             }
         }
+    }
+
+    // Vrátí aktuální odhadovanou pozici robota vůči startu (pro fallback, když kotvy nejsou zamčené)
+    void getPoseRelativeToStart(float& outRx, float& outRy, float& outDeg) const {
+        float h = _start.h * (float)M_PI / 180.0f;
+        float c = cosf(h), s = sinf(h);
+        float dx = _pose.x - _start.x;
+        float dy = _pose.y - _start.y;
+        outRx = dx * c - dy * s;
+        outRy = dx * s + dy * c;
+        outDeg = norm360(_pose.h - _start.h);
     }
 
     // Náhled surových bodů pro mini-radar vlevo dole v sim_viz.py (souřadnice robota)
