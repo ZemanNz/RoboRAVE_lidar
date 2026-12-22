@@ -31,7 +31,50 @@ static const uint16_t WIFI_TCP_PORT = 3333;
 static WiFiServer     wifiServer(WIFI_TCP_PORT);
 static WiFiClient     wifiClient;
 
-static Stream& pcVystup() {
+// Rychlý RAM buffer pro Wi-Fi / Serial: místo 100–1800 malých TCP paketů za snímek
+// složí celý JSON v RAM a odešle ho JEDNÍM voláním write() (< 1.5 ms, nulové zasekávání!)
+class BufferedStream : public Stream {
+public:
+    void begin(Stream& target) { _target = &target; _len = 0; }
+    void flushOut() {
+        if (_target && _len > 0) {
+            _target->write(_buf, _len);
+            _len = 0;
+        }
+    }
+    size_t write(uint8_t b) override {
+        _buf[_len++] = b;
+        if (_len >= sizeof(_buf)) flushOut();
+        return 1;
+    }
+    size_t write(const uint8_t* data, size_t size) override {
+        size_t sent = 0;
+        while (size > 0) {
+            size_t space = sizeof(_buf) - _len;
+            size_t chunk = (size < space) ? size : space;
+            memcpy(_buf + _len, data, chunk);
+            _len += chunk;
+            data += chunk;
+            size -= chunk;
+            sent += chunk;
+            if (_len >= sizeof(_buf)) flushOut();
+        }
+        return sent;
+    }
+    int available() override { return _target ? _target->available() : 0; }
+    int read() override      { return _target ? _target->read() : -1; }
+    int peek() override      { return _target ? _target->peek() : -1; }
+    void flush() override    { flushOut(); }
+
+private:
+    Stream* _target = nullptr;
+    uint8_t _buf[8192];
+    size_t  _len = 0;
+};
+
+static BufferedStream txBuf;
+
+static Stream& pcRawVystup() {
     if (wifiClient && wifiClient.connected()) return wifiClient;
     return Serial;
 }
@@ -42,6 +85,7 @@ static void obsluzWifiKlienta() {
         if (wifiClient) wifiClient.stop();
         wifiClient = novy;
         wifiClient.setNoDelay(true);
+        wifiClient.setTimeout(20);
         Serial.println(F("# [WIFI] Klient pripojen na TCP 3333"));
     }
 }
@@ -88,7 +132,7 @@ static void aktualizujStatickouMapuVSim(int confirmedCount) {
                             lx, ly, ld, ax, ay, an);
 }
 
-static bool simMode = false;     // false = lidar_viz.py, true = sim_viz.py
+static bool simMode = true;      // výchozí sim_viz.py (lidar_viz.py po připojení pošle "VIZ")
 static bool autoFov = true;      // na startu 180°, po vyjetí do pole automaticky 360°
 
 // ---- Komunikace s RBCX (dvě jednoduché struktury) ----
@@ -144,21 +188,36 @@ static bool zkontrolujStop(Stream& port) {
     return false;
 }
 
+static void odesliSimStavTed() {
+    txBuf.begin(pcRawVystup());
+    sim.sendIfNeeded(txBuf);
+    txBuf.flushOut();
+}
+
 static bool cekejNaHotovo(uint16_t id, uint32_t timeoutMs = 15000) {
     uint32_t t0 = millis();
+    uint32_t lastUiMs = millis();
     while (millis() - t0 < timeoutMs) {
         aktualizujStavRbcx();
         obsluzWifiKlienta();
         if (zkontrolujStop(Serial)) return false;
         if (wifiClient && wifiClient.connected() && zkontrolujStop(wifiClient)) return false;
+
+        // Průběžně posílej živé gyro/ujeto během jízdy, aby sim_viz.py přes Wi-Fi nezamrzal
+        if (simMode && millis() - lastUiMs >= 160) {
+            lastUiMs = millis();
+            sim.setRbcxStatus(rbcxPripojeno(), stav.gyroOk, stav.uhel, stav.ujetoMm);
+            odesliSimStavTed();
+        }
+
         if (stav.posledniId == id && stav.hotovo) {
-            pcVystup().printf("# [RBCX] Hotovo (id=%u, uhel=%.1f°, ujeto=%.0f mm)\n",
-                              id, stav.uhel, stav.ujetoMm);
+            Serial.printf("# [RBCX] Hotovo (id=%u, uhel=%.1f°, ujeto=%.0f mm)\n",
+                          id, stav.uhel, stav.ujetoMm);
             return true;
         }
-        delay(10);
+        delay(5);
     }
-    pcVystup().printf("# [RBCX] Timeout na id=%u!\n", id);
+    Serial.printf("# [RBCX] Timeout na id=%u!\n", id);
     return false;
 }
 
@@ -366,7 +425,7 @@ static void zpracujRadekPc(char* line) {
     }
     if (strcmp(line, "VIZ") == 0) {
         simMode = false;
-        pcVystup().println(F("# [MODE] Prepnut na plny stream (lidar_viz.py)"));
+        pcRawVystup().println(F("# [MODE] Prepnut na plny stream (lidar_viz.py)"));
         return;
     }
     if (strncmp(line, "SIM ", 4) == 0) {
@@ -446,6 +505,7 @@ void setup() {
     WiFi.mode(WIFI_AP);
     WiFi.softAP(WIFI_AP_SSID, WIFI_AP_PASS);
     WiFi.setSleep(false);
+    WiFi.setTxPower(WIFI_POWER_19_5dBm);
     wifiServer.begin();
     wifiServer.setNoDelay(true);
 
@@ -456,7 +516,10 @@ void setup() {
 }
 
 void loop() {
-    // 1. LiDAR: sběr bodů a výpočet detekce
+    // 1. Příkazy z PC (USB i Wi-Fi) vyřídíme hned, aby VIZ / SIM PING / STOP neměly zpoždění
+    obsluzPc();
+
+    // 2. LiDAR: sběr bodů a výpočet detekce
     lidar.update(config);
     if (lidar.hasNewScan()) {
         uint32_t tStart = micros();
@@ -500,9 +563,10 @@ void loop() {
         aktualizujStatickouMapuVSim(confirmedCount);
         sim.setRawPreview(scanPoints, rawCount, config.max_range_mm, config.fov_limited, config.angle_offset_deg);
 
-        // Pokud je aktivní lidar_viz.py, pošli kompletní JSON rámec (přes Wi-Fi nebo USB)
+        // Pokud je aktivní lidar_viz.py, pošli kompletní JSON rámec V JEDNOM TCP PAKETU!
         if (!simMode) {
-            comm.setPort(pcVystup());
+            txBuf.begin(pcRawVystup());
+            comm.setPort(txBuf);
             LidarDiagnostics diag;
             diag.scan_fps     = lidar.getScanFps();
             diag.total_points = rawCount;
@@ -513,16 +577,15 @@ void loop() {
             comm.sendFrame(scanPoints, rawCount, detectedBoxes, boxCount,
                            staticBoxes, staticCount, staticTargets, targetCount,
                            staticRoute, routeCount, diag, 2);
+            txBuf.flushOut();
         }
     }
 
-    // 2. Stav z RBCX (každých 40 ms)
+    // 3. Stav z RBCX (každých 40 ms) a 1-paketový výstup pro sim_viz.py
     aktualizujStavRbcx();
     sim.setRbcxStatus(rbcxPripojeno(), stav.gyroOk, stav.uhel, stav.ujetoMm);
 
-    // 3. Příkazy z PC (USB i Wi-Fi) a výstup pro sim_viz.py
-    obsluzPc();
     if (simMode) {
-        sim.sendIfNeeded(pcVystup());
+        odesliSimStavTed();
     }
 }

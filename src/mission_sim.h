@@ -388,7 +388,7 @@ public:
 
     void sendIfNeeded(Stream& out) {
         uint32_t now = millis();
-        if (!_dirty && now - _lastSendMs < 200) return;
+        if (!_dirty && now - _lastSendMs < 120) return;
         _dirty = false;
         _lastSendMs = now;
         sendState(out);

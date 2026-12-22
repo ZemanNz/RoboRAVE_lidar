@@ -77,7 +77,7 @@ import socket
 
 class TcpLinePort:
     """Drop-in náhrada za serial.Serial pro bezdrátové TCP připojení přes ESP32 Wi-Fi AP."""
-    def __init__(self, host, port, timeout=3.0):
+    def __init__(self, host, port, timeout=1.5):
         self.sock = socket.create_connection((host, port), timeout=timeout)
         self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.sock.setblocking(False)
@@ -89,7 +89,7 @@ class TcpLinePort:
             return
         try:
             while True:
-                chunk = self.sock.recv(16384)
+                chunk = self.sock.recv(32768)
                 if not chunk:
                     self.is_open = False
                     break
@@ -98,11 +98,17 @@ class TcpLinePort:
             pass
         except OSError:
             self.is_open = False
+        # Zahodit starý backlog, aby vizualizace měla vždy nulové zpoždění
+        if len(self._buf) > 131072:
+            nl = self._buf.rfind(b"\n", 0, len(self._buf) - 16384)
+            if nl >= 0:
+                del self._buf[:nl + 1]
 
     @property
     def in_waiting(self):
         self._pump()
-        return len(self._buf)
+        # KLÍČOVÉ PROTI ZAMRZNUTÍ: vrať > 0 jen tehdy, když už v bufferu čeká celý řádek '\n'!
+        return len(self._buf) if (b"\n" in self._buf) else 0
 
     def readline(self):
         self._pump()
@@ -2178,13 +2184,24 @@ class DualLidarVisualizer:
 
     def read_serial(self):
         if not self.ser or not self.ser.is_open: return
-        newest = None
+        newest_line = None
         while self.ser.in_waiting > 0:
             try:
-                line = self.ser.readline().decode('utf-8', errors='ignore').strip()
+                raw_line = self.ser.readline()
+                if not raw_line:
+                    break
+                line = raw_line.decode('utf-8', errors='ignore').strip()
                 if line.startswith("{") and line.endswith("}"):
-                    newest = json.loads(line)
-            except: pass
+                    newest_line = line
+            except:
+                break
+
+        newest = None
+        if newest_line is not None:
+            try:
+                newest = json.loads(newest_line)
+            except:
+                newest = None
 
         if newest is not None and not self.frozen:
             self.last_frame = newest

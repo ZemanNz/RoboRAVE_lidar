@@ -70,7 +70,7 @@ def get_wifi_target():
 
 class TcpLinePort:
     """Drop-in náhrada za serial.Serial pro TCP připojení přes ESP32 Wi-Fi AP."""
-    def __init__(self, host, port, timeout=3.0):
+    def __init__(self, host, port, timeout=1.2):
         self.host = host
         self.port = port
         self.sock = socket.create_connection((host, port), timeout=timeout)
@@ -84,7 +84,7 @@ class TcpLinePort:
             return
         try:
             while True:
-                chunk = self.sock.recv(16384)
+                chunk = self.sock.recv(32768)
                 if not chunk:
                     self.is_open = False
                     break
@@ -93,6 +93,11 @@ class TcpLinePort:
             pass
         except OSError:
             self.is_open = False
+        # Ochrana proti zahlcení starými rámci
+        if len(self._buf) > 131072:
+            nl = self._buf.rfind(b"\n", 0, len(self._buf) - 16384)
+            if nl >= 0:
+                del self._buf[:nl + 1]
 
     @property
     def in_waiting(self):
@@ -643,6 +648,7 @@ class SimViz:
         self.add_type = 1  # výchozí typ nové svíčky: 1 stěna (0=volná, 1=1 stěna, 2=L-roh)
         self.waiting_real = False
         self.rx_buf = b""
+        self.last_reconnect = 0.0
 
         self.field_w_mm, self.field_h_mm = 2400.0, 3500.0
         self.update_field_geometry()
@@ -750,6 +756,20 @@ class SimViz:
 
     def read_serial(self):
         if not self.ser:
+            if self.wifi_target and (time.time() - self.last_reconnect) >= 2.0:
+                self.last_reconnect = time.time()
+                self.open_serial()
+            return
+        if hasattr(self.ser, "is_open") and not self.ser.is_open:
+            try:
+                self.ser.close()
+            except Exception:
+                pass
+            self.ser = None
+            self.rx_buf = b""
+            self.waiting_real = False
+            self.last_reconnect = time.time()
+            self.add_log("Wi-Fi spojení přerušeno – zkouším znovu připojit...", YELLOW)
             return
         try:
             n = self.ser.in_waiting
@@ -758,25 +778,45 @@ class SimViz:
         except Exception as e:
             self.add_log(f"Chyba čtení: {e}", RED)
             self.ser = None
+            self.rx_buf = b""
+            self.waiting_real = False
             return
+
+        # Ochrana proti starému backlogu v rx_buf
+        if len(self.rx_buf) > 131072:
+            nl = self.rx_buf.rfind(b"\n", 0, len(self.rx_buf) - 16384)
+            if nl >= 0:
+                self.rx_buf = self.rx_buf[nl + 1:]
+
+        newest_sim = None
         while b"\n" in self.rx_buf:
             line, self.rx_buf = self.rx_buf.split(b"\n", 1)
             line = line.decode("utf-8", errors="replace").strip()
             if not line:
                 continue
             if line.startswith("{"):
-                try:
-                    msg = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if "log" in msg:
-                    txt = msg["log"]
-                    col = RED if txt.startswith("POZOR") else TEXT
-                    self.add_log(txt, col)
-                elif msg.get("sim") == 1:
-                    self.on_state(msg)
+                if '"log"' in line:
+                    try:
+                        msg = json.loads(line)
+                        if "log" in msg:
+                            txt = msg["log"]
+                            col = RED if txt.startswith("POZOR") else TEXT
+                            self.add_log(txt, col)
+                    except json.JSONDecodeError:
+                        pass
+                elif '"sim":1' in line:
+                    newest_sim = line
             elif line.startswith("#"):
                 self.add_log(line, DIM)
+
+        # Zpracuj jen NEJNOVĚJŠÍ stavový snímek (maximální svižnost bez zpoždění!)
+        if newest_sim is not None:
+            try:
+                msg = json.loads(newest_sim)
+                if msg.get("sim") == 1:
+                    self.on_state(msg)
+            except json.JSONDecodeError:
+                pass
 
     def on_state(self, st):
         prev = self.state
@@ -1153,17 +1193,14 @@ class SimViz:
             self.scr.blit(msg, msg.get_rect(center=inner.center))
             return
 
-        # 1. Slabá síť zamčených kotev (RobotLocalizer)
+        # 1. Slabá síť zamčených kotev (bez alokace SRCALPHA Surface v každém snímku!)
         if len(sm_anchors) >= 2:
-            anc_surf = pygame.Surface((inner.width, inner.height), pygame.SRCALPHA)
             for i in range(len(sm_anchors)):
                 for j in range(i + 1, len(sm_anchors)):
                     p1 = m2s(sm_anchors[i][0], sm_anchors[i][1])
                     p2 = m2s(sm_anchors[j][0], sm_anchors[j][1])
-                    pygame.draw.line(anc_surf, (255, 210, 70, 55),
-                                     (p1[0] - inner.left, p1[1] - inner.top),
-                                     (p2[0] - inner.left, p2[1] - inner.top), 1)
-            self.scr.blit(anc_surf, inner.topleft)
+                    if inner.collidepoint(p1) or inner.collidepoint(p2):
+                        pygame.draw.line(self.scr, (78, 86, 46), p1, p2, 1)
             for a in sm_anchors:
                 ap = m2s(a[0], a[1])
                 if inner.collidepoint(ap):
