@@ -59,18 +59,17 @@ struct TrackedBox {
 enum TargetType {
     TARGET_SOLO = 0,    // Volná svíčka bez stěn
     TARGET_WALL = 1,    // Svíčka chráněná 1 deskou (300 mm)
-    TARGET_CORNER = 2,  // Svíčka v rohu mezi 2 deskami (L-box)
-    TARGET_UBOX = 3     // Svíčka v U-boxu mezi 3 deskami
+    TARGET_CORNER = 2   // Svíčka v rohu mezi 2 deskami (L-box)
 };
 
 // Kompletní cíl detekovaný a spočítaný přímo na ESP32 (Svíčka, Stěny, Waypoint 38cm, Nájezd)
 struct TargetDetail {
     int id;                        // 1 .. 4
-    TargetType type;               // SOLO, WALL, CORNER, UBOX
+    TargetType type;               // SOLO, WALL, CORNER
     BoundingBox box;               // Ohraničující box
     float candle_x, candle_y;      // Přesný střed plamene svíčky v mm
-    int wall_count;                // 0, 1, 2 nebo 3 stěny
-    WallSegment walls[3];          // Úsečky stěn v mm
+    int wall_count;                // 0, 1 nebo 2 stěny
+    WallSegment walls[2];          // Úsečky stěn v mm
     float waypoint_x, waypoint_y;  // Cílový nájezdový bod (38 cm před svíčkou v mm)
     float approach_dx, approach_dy;// Směrový vektor nájezdu (od waypointu do svíčky)
     float travel_dist_mm;          // Vzdálenost od středu robota k waypointu v mm

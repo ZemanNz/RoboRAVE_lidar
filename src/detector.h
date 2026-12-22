@@ -1224,8 +1224,8 @@ public:
             float span = sqrtf(w * w + h * h);
 
             // Filtrace:
-            // 1. Zdi arény / místnosti (> 720 mm) ZAHODIT (45° otočený U-box má diagonálu ~600 mm + rezerva na šum)
-            if (span > 720.0f || maxSide > 650.0f) continue;
+            // 1. Zdi arény / místnosti (> 650 mm) ZAHODIT
+            if (span > 650.0f || maxSide > 620.0f) continue;
             // 2. Mikroskopický šum (< 20 mm) ZAHODIT
             if (span < 20.0f) continue;
             // 3. Poměr stran (pro k > 7 nesmí být zeď 1:10)
@@ -1280,19 +1280,17 @@ public:
         target.box = box;
         target.is_visible = true;
 
-        // Rezerva boxu pro hledání detailů (65 mm, aby při probliknutí 3. stěny U-boxu nebyla odstřižena!)
-        float search_margin = 65.0f;
+        // Rezerva boxu výhradně pro hledání detailů uvnitř tohoto boxu (margin 25 mm)
+        float search_margin = 25.0f;
         float bMinX = box.min_x - search_margin;
         float bMaxX = box.max_x + search_margin;
         float bMinY = box.min_y - search_margin;
         float bMaxY = box.max_y + search_margin;
 
-        // Statická pole (250 bodů) — zblízka má U-box snadno 140–220 bodů a limit 120 uřízl 3. stěnu!
-        static const int MAX_BOX_PTS = 250;
-        static int boxIndices[MAX_BOX_PTS];
+        int boxIndices[120];
         int boxPtCount = 0;
         float sumX = 0.0f, sumY = 0.0f;
-        for (int i = 0; i < count && boxPtCount < MAX_BOX_PTS; i++) {
+        for (int i = 0; i < count && boxPtCount < 120; i++) {
             if (!points[i].valid) continue;
             float px = points[i].x;
             float py = points[i].y;
@@ -1302,24 +1300,6 @@ public:
                 sumY += py;
             }
         }
-
-        // Pomocná funkce: přesné proložení přímky nejmenšími čtverci (2D PCA) ze všech inlierů
-        auto fitLinePCA = [&](const int* idxs, int n, float& outMx, float& outMy, float& outUx, float& outUy) {
-            if (n < 2) return;
-            float sx = 0.0f, sy = 0.0f;
-            for (int k = 0; k < n; k++) { sx += points[idxs[k]].x; sy += points[idxs[k]].y; }
-            outMx = sx / (float)n;
-            outMy = sy / (float)n;
-            float sxx = 0.0f, syy = 0.0f, sxy = 0.0f;
-            for (int k = 0; k < n; k++) {
-                float dx = points[idxs[k]].x - outMx;
-                float dy = points[idxs[k]].y - outMy;
-                sxx += dx * dx; syy += dy * dy; sxy += dx * dy;
-            }
-            float theta = 0.5f * atan2f(2.0f * sxy, sxx - syy);
-            outUx = cosf(theta);
-            outUy = sinf(theta);
-        };
 
         // Malý shluk nebo samostatná svíčka
         if (boxPtCount < 5 || box.span_mm < 160.0f || box.is_solo_candle) {
@@ -1341,8 +1321,7 @@ public:
         }
 
         // 1. Detekce první stěny (Wall 1) pomocí RANSAC přes celý box
-        static int bestW1Inliers[MAX_BOX_PTS];
-        static int tempInl[MAX_BOX_PTS];
+        int bestW1Inliers[120];
         int bestW1Count = 0;
         int p1_idx = -1, p2_idx = -1;
         float bestW1Len = 0.0f;
@@ -1365,6 +1344,7 @@ public:
                 float ny = (x2 - x1) / d;
 
                 int inlCount = 0;
+                int tempInl[120];
                 for (int k = 0; k < boxPtCount; k++) {
                     int pIdx = boxIndices[k];
                     float dist = fabsf((points[pIdx].x - x1) * nx + (points[pIdx].y - y1) * ny);
@@ -1441,7 +1421,7 @@ public:
         }
 
         // 2. Hledání druhé stěny (Wall 2) kolmé na stěnu 1
-        static int outlierIndices[MAX_BOX_PTS];
+        int outlierIndices[120];
         int outCount = 0;
         for (int i = 0; i < boxPtCount; i++) {
             int idx = boxIndices[i];
@@ -1452,8 +1432,7 @@ public:
             if (!isInl) outlierIndices[outCount++] = idx;
         }
 
-        static int bestW2Inliers[MAX_BOX_PTS];
-        static int tempInl2[MAX_BOX_PTS];
+        int bestW2Inliers[120];
         int bestW2Count = 0;
         int q1_idx = -1, q2_idx = -1;
 
@@ -1480,6 +1459,7 @@ public:
                     float qnx = -quy;
                     float qny = qux;
                     int inl2 = 0;
+                    int tempInl2[120];
                     for (int k = 0; k < outCount; k++) {
                         int pIdx = outlierIndices[k];
                         float dist = fabsf((points[pIdx].x - qx1) * qnx + (points[pIdx].y - qy1) * qny);
@@ -1510,27 +1490,26 @@ public:
 
         // Vyhodnotíme geometrii stěn pro zónu vyloučení
         float wallExclusionDist = 26.0f; // 26 mm ochranný koridor (spolehlivě odfiltruje stěnu, ale nepohltí svíčku)
-        static int nonWallPts[MAX_BOX_PTS];
+        int nonWallPts[120];
         int nonWallCount = 0;
 
-        // VĚTEV A: ROH (2 STĚNY) nebo U-BOX (3 STĚNY)
+        // VĚTEV A: ROH (2 STĚNY)
         if (bestW2Count >= 4 && q1_idx >= 0) {
             target.type = TARGET_CORNER;
             target.wall_count = 2;
 
-            // Zpřesnění směru obou stěn přes PCA (odstraní zkreslení šumem ze 2 bodů!)
-            float w1_mx = points[p1_idx].x, w1_my = points[p1_idx].y;
-            float w2_mx = points[q1_idx].x, w2_my = points[q1_idx].y;
-            float u2x = 0.0f, u2y = 0.0f;
-            fitLinePCA(bestW1Inliers, bestW1Count, w1_mx, w1_my, u1x, u1y);
-            fitLinePCA(bestW2Inliers, bestW2Count, w2_mx, w2_my, u2x, u2y);
+            float qdx = points[q2_idx].x - points[q1_idx].x;
+            float qdy = points[q2_idx].y - points[q1_idx].y;
+            float L2 = hypotf(qdx, qdy);
+            float u2x = qdx / L2;
+            float u2y = qdy / L2;
 
             float cross = u1x * u2y - u1y * u2x;
             float Vx = 0.0f, Vy = 0.0f;
             if (fabsf(cross) > 1e-4f) {
-                float s = ((w2_mx - w1_mx) * u2y - (w2_my - w1_my) * u2x) / cross;
-                Vx = w1_mx + s * u1x;
-                Vy = w1_my + s * u1y;
+                float s = ((points[q1_idx].x - points[p1_idx].x) * u2y - (points[q1_idx].y - points[p1_idx].y) * u2x) / cross;
+                Vx = points[p1_idx].x + s * u1x;
+                Vy = points[p1_idx].y + s * u1y;
             } else {
                 Vx = (w1_sx + w1_ex) * 0.5f;
                 Vy = (w1_sy + w1_ey) * 0.5f;
@@ -1581,193 +1560,23 @@ public:
                 float ty = arm1_uy; arm1_uy = arm2_uy; arm2_uy = ty;
             }
 
-            // --- POKUS O DETEKCI 3. STĚNY (U-BOX) ---
-            static int rem3[MAX_BOX_PTS];
-            int rem3Count = 0;
-            for (int i = 0; i < boxPtCount; i++) {
-                int idx = boxIndices[i];
-                bool used = false;
-                for (int k = 0; k < bestW1Count; k++) if (bestW1Inliers[k] == idx) { used = true; break; }
-                if (!used) {
-                    for (int k = 0; k < bestW2Count; k++) if (bestW2Inliers[k] == idx) { used = true; break; }
-                }
-                if (used) continue;
-                float px = points[idx].x, py = points[idx].y;
-                float d1 = distToSegment(px, py, target.walls[0].x1, target.walls[0].y1, target.walls[0].x2, target.walls[0].y2);
-                float d2 = distToSegment(px, py, target.walls[1].x1, target.walls[1].y1, target.walls[1].x2, target.walls[1].y2);
-                if (d1 > 24.0f && d2 > 24.0f) {
-                    rem3[rem3Count++] = idx;
-                }
-            }
-
-            bool foundUbox = false;
-            int uBackIsArm1 = 0; // 1 = arm1 je zadní stěna, 2 = arm2 je zadní stěna
-            int bestW3Count = 0;
-            static int bestW3Inl[MAX_BOX_PTS];
-            static int tempInl3[MAX_BOX_PTS];
-            float bestW3MidX = 0.0f, bestW3MidY = 0.0f;
-            float bestW3Len = 0.0f;
-            float bestW3Dist = 0.0f;
-            float bestW3SideSign = 1.0f;
-
-            if (rem3Count >= 3) {
-                int step3 = (rem3Count > 36) ? (rem3Count / 30) : 1;
-                for (int i = 0; i < rem3Count; i += step3) {
-                    int r1 = rem3[i];
-                    float rx1 = points[r1].x, ry1 = points[r1].y;
-                    for (int j = i + step3; j < rem3Count; j += step3) {
-                        int r2 = rem3[j];
-                        float rx2 = points[r2].x, ry2 = points[r2].y;
-                        float rd = hypotf(rx2 - rx1, ry2 - ry1);
-                        if (rd < 45.0f) continue;
-
-                        float rux = (rx2 - rx1) / rd;
-                        float ruy = (ry2 - ry1) / rd;
-                        float dot1 = fabsf(rux * arm1_ux + ruy * arm1_uy);
-                        float dot2 = fabsf(rux * arm2_ux + ruy * arm2_uy);
-
-                        int candMode = 0;
-                        if (dot1 <= 0.50f && dot2 >= 0.72f) candMode = 1;      // arm1 = zadní, arm2+W3 = boční
-                        else if (dot2 <= 0.50f && dot1 >= 0.72f) candMode = 2; // arm2 = zadní, arm1+W3 = boční
-                        if (candMode == 0) continue;
-
-                        float rnx = -ruy, rny = rux;
-                        int inl3 = 0;
-                        float sumX3 = 0.0f, sumY3 = 0.0f;
-                        float minT3 = 99999.0f, maxT3 = -99999.0f;
-                        for (int k = 0; k < rem3Count; k++) {
-                            int pIdx = rem3[k];
-                            float dist = fabsf((points[pIdx].x - rx1) * rnx + (points[pIdx].y - ry1) * rny);
-                            if (dist <= 22.0f) {
-                                tempInl3[inl3++] = pIdx;
-                                sumX3 += points[pIdx].x;
-                                sumY3 += points[pIdx].y;
-                                float pr = (points[pIdx].x - rx1) * rux + (points[pIdx].y - ry1) * ruy;
-                                if (pr < minT3) minT3 = pr;
-                                if (pr > maxT3) maxT3 = pr;
-                            }
-                        }
-                        if (inl3 < 3 || (maxT3 - minT3) < 50.0f) continue;
-
-                        float mx3 = sumX3 / (float)inl3;
-                        float my3 = sumY3 / (float)inl3;
-                        float backUx = (candMode == 1) ? arm1_ux : arm2_ux;
-                        float backUy = (candMode == 1) ? arm1_uy : arm2_uy;
-                        float openUx = (candMode == 1) ? arm2_ux : arm1_ux;
-                        float openUy = (candMode == 1) ? arm2_uy : arm1_uy;
-
-                        float alongBack = (mx3 - Vx) * backUx + (my3 - Vy) * backUy;
-                        float alongOpen = (mx3 - Vx) * openUx + (my3 - Vy) * openUy;
-                        float sep = fabsf(alongBack);
-
-                        // U-box má šířku ~300 mm (svíčka je ~150 mm od stěn -> sep >= 210 mm ji vyřadí!)
-                        if (sep >= 210.0f && sep <= 390.0f && alongOpen >= 10.0f && alongOpen <= 380.0f) {
-                            float dCornerMin = 99999.0f;
-                            for (int k = 0; k < inl3; k++) {
-                                float ao = (points[tempInl3[k]].x - Vx) * openUx + (points[tempInl3[k]].y - Vy) * openUy;
-                                if (ao >= -30.0f && ao < dCornerMin) dCornerMin = ao;
-                            }
-                            if (dCornerMin <= 220.0f && inl3 > bestW3Count) {
-                                foundUbox = true;
-                                uBackIsArm1 = candMode;
-                                bestW3Count = inl3;
-                                for (int k = 0; k < inl3; k++) bestW3Inl[k] = tempInl3[k];
-                                bestW3MidX = mx3;
-                                bestW3MidY = my3;
-                                bestW3Len = maxT3 - minT3;
-                                bestW3Dist = fmaxf(240.0f, fminf(340.0f, sep));
-                                bestW3SideSign = (alongBack >= 0.0f) ? 1.0f : -1.0f;
-                            }
-                        }
-                    }
-                }
-            }
-
-            if (foundUbox) {
-                target.type = TARGET_UBOX;
-                target.wall_count = 3;
-
-                float backUx = (uBackIsArm1 == 1) ? (arm1_ux * bestW3SideSign) : (arm2_ux * bestW3SideSign);
-                float backUy = (uBackIsArm1 == 1) ? (arm1_uy * bestW3SideSign) : (arm2_uy * bestW3SideSign);
-                float openUx = (uBackIsArm1 == 1) ? arm2_ux : arm1_ux;
-                float openUy = (uBackIsArm1 == 1) ? arm2_uy : arm1_uy;
-                float sideALen = fmaxf(240.0f, (uBackIsArm1 == 1) ? arm2_len : arm1_len);
-                float sideBLen = fmaxf(240.0f, bestW3Len);
-
-                float vax = Vx, vay = Vy;
-                float vbx = Vx + backUx * bestW3Dist;
-                float vby = Vy + backUy * bestW3Dist;
-
-                // walls[0] = zadní stěna, walls[1] a walls[2] = boční stěny
-                target.walls[0] = {vax, vay, vbx, vby, bestW3Dist, (uBackIsArm1 == 1) ? bestW1Count : bestW2Count};
-                target.walls[1] = {vax, vay, vax + openUx * sideALen, vay + openUy * sideALen, sideALen, (uBackIsArm1 == 1) ? bestW2Count : bestW1Count};
-                target.walls[2] = {vbx, vby, vbx + openUx * sideBLen, vby + openUy * sideBLen, sideBLen, bestW3Count};
-
-                // Svíčku hledáme POUZE uvnitř U-boxu (daleko od všech 3 stěn i jejich konců!)
-                float uSumX = 0.0f, uSumY = 0.0f;
-                int uCandCnt = 0;
-                for (int i = 0; i < boxPtCount; i++) {
-                    int idx = boxIndices[i];
-                    float px = points[idx].x, py = points[idx].y;
-                    float d0 = distToSegment(px, py, target.walls[0].x1, target.walls[0].y1, target.walls[0].x2, target.walls[0].y2);
-                    float d1 = distToSegment(px, py, target.walls[1].x1, target.walls[1].y1, target.walls[1].x2, target.walls[1].y2);
-                    float d2 = distToSegment(px, py, target.walls[2].x1, target.walls[2].y1, target.walls[2].x2, target.walls[2].y2);
-                    if (d0 <= 32.0f || d1 <= 32.0f || d2 <= 32.0f) continue;
-
-                    float lat   = (px - vax) * backUx + (py - vay) * backUy;
-                    float depth = (px - vax) * openUx + (py - vay) * openUy;
-                    if (lat >= 35.0f && lat <= bestW3Dist - 35.0f && depth >= 45.0f && depth <= 265.0f) {
-                        uSumX += px;
-                        uSumY += py;
-                        uCandCnt++;
-                    }
-                }
-
-                if (uCandCnt >= 2) {
-                    target.candle_x = uSumX / (float)uCandCnt;
-                    target.candle_y = uSumY / (float)uCandCnt;
-                } else {
-                    // Pokud svíčku uvnitř stíní stěny, použij přesný geometrický střed U-boxu
-                    target.candle_x = vax + backUx * (bestW3Dist * 0.5f) + openUx * 150.0f;
-                    target.candle_y = vay + backUy * (bestW3Dist * 0.5f) + openUy * 150.0f;
-                }
-
-                target.waypoint_x = target.candle_x + openUx * 380.0f;
-                target.waypoint_y = target.candle_y + openUy * 380.0f;
-                target.approach_dx = -openUx;
-                target.approach_dy = -openUy;
-                target.travel_dist_mm = hypotf(target.waypoint_x, target.waypoint_y);
-                return target;
-            }
-
-            // Osa rohu (bisektor) pro L-roh (2 stěny)
+            // Osa rohu (bisektor)
             float bisect_x = arm1_ux + arm2_ux;
             float bisect_y = arm1_uy + arm2_uy;
             float blen = hypotf(bisect_x, bisect_y);
             float u_open_x = (blen > 0.01f) ? (bisect_x / blen) : 0.0f;
             float u_open_y = (blen > 0.01f) ? (bisect_y / blen) : 1.0f;
 
-            // Vyhledáme body boxu MIMO obě stěny a MIMO jejich volné konce (oprava falešných svíček na koncích!)
-            const float cornerExcl = 34.0f;
+            // Vyhledáme body boxu MIMO obě stěny (mimo zónu stěn)
             for (int i = 0; i < boxPtCount; i++) {
                 int idx = boxIndices[i];
                 float px = points[idx].x;
                 float py = points[idx].y;
                 float d1 = distToSegment(px, py, target.walls[0].x1, target.walls[0].y1, target.walls[0].x2, target.walls[0].y2);
                 float d2 = distToSegment(px, py, target.walls[1].x1, target.walls[1].y1, target.walls[1].x2, target.walls[1].y2);
-                if (d1 <= cornerExcl || d2 <= cornerExcl) continue;
-
-                // Odmítnout body těsně u vnějších konců obou stěn
-                float e1 = hypotf(px - target.walls[0].x2, py - target.walls[0].y2);
-                float e2 = hypotf(px - target.walls[1].x2, py - target.walls[1].y2);
-                if (e1 < 42.0f || e2 < 42.0f) continue;
-
-                // Bod musí ležet uvnitř otevřeného kvadrantu rohu (ne za/podél vnější hrany stěny)
-                float pAlong1 = (px - Vx) * arm1_ux + (py - Vy) * arm1_uy;
-                float pAlong2 = (px - Vx) * arm2_ux + (py - Vy) * arm2_uy;
-                if (pAlong1 < 20.0f || pAlong2 < 20.0f) continue;
-
-                nonWallPts[nonWallCount++] = idx;
+                if (d1 > wallExclusionDist && d2 > wallExclusionDist) {
+                    nonWallPts[nonWallCount++] = idx;
+                }
             }
 
             // Svíčka je největší kompaktní shluk v nonWallPts
@@ -1820,9 +1629,9 @@ public:
                 target.candle_x = nSumX / (float)nonWallCount;
                 target.candle_y = nSumY / (float)nonWallCount;
             } else {
-                // Fallback nastane POUZE tehdy, pokud v boxu není žádný vnitřní bod svíčky (např. úplný zástin)
-                target.candle_x = Vx + u_open_x * 180.0f;
-                target.candle_y = Vy + u_open_y * 180.0f;
+                // Fallback nastane POUZE tehdy, pokud v boxu není vůbec žádný bod svíčky (např. úplný zástin)
+                target.candle_x = Vx + u_open_x * 85.0f;
+                target.candle_y = Vy + u_open_y * 85.0f;
             }
 
             target.candle_x = fmaxf(box.min_x, fminf(box.max_x, target.candle_x));
@@ -1967,7 +1776,7 @@ struct TrackedTarget {
     float best_dist_mm;             // Nejkratší naměřená vzdálenost od senzoru k cíli
     int close_hits;                 // Počet potvrzení zblízka (< 950 mm)
     bool has_close_lock;            // Zda je aktivní zámek vysoké jistoty zblízka
-    int type_votes[4];              // [0]=SOLO, [1]=WALL, [2]=CORNER, [3]=UBOX
+    int type_votes[3];              // [0]=SOLO, [1]=WALL, [2]=CORNER
     int hits;
     int missed;
     int solo_streak;
@@ -2128,11 +1937,8 @@ public:
                         tt.best_dist_mm = d_sensor;
                     }
 
-                    if (liveT.type == TARGET_UBOX) {
-                        tt.type_votes[TARGET_UBOX] += 3;   // U-BOX (3 stěny) má nejvyšší strukturální váhu
-                        tt.solo_streak = 0;
-                    } else if (liveT.type == TARGET_CORNER) {
-                        tt.type_votes[TARGET_CORNER] += 2; // ROH má vyšší strukturální váhu
+                    if (liveT.type == TARGET_CORNER) {
+                        tt.type_votes[TARGET_CORNER] += 2; // ROH má nejvyšší strukturální váhu
                         tt.solo_streak = 0;
                     } else if (liveT.type == TARGET_WALL) {
                         tt.type_votes[TARGET_WALL]++;
@@ -2142,30 +1948,24 @@ public:
                         tt.solo_streak++;
                     }
 
-                    int totalVotes = tt.type_votes[0] + tt.type_votes[1] + tt.type_votes[2] + tt.type_votes[3];
+                    int totalVotes = tt.type_votes[0] + tt.type_votes[1] + tt.type_votes[2];
                     if (totalVotes >= 14) {
-                        tt.type_votes[0] /= 2; tt.type_votes[1] /= 2; tt.type_votes[2] /= 2; tt.type_votes[3] /= 2;
+                        tt.type_votes[0] /= 2; tt.type_votes[1] /= 2; tt.type_votes[2] /= 2;
                     }
 
-                    int vSolo   = tt.type_votes[TARGET_SOLO];
-                    int vWall   = tt.type_votes[TARGET_WALL];
+                    int vSolo = tt.type_votes[TARGET_SOLO];
+                    int vWall = tt.type_votes[TARGET_WALL];
                     int vCorner = tt.type_votes[TARGET_CORNER];
-                    int vUbox   = tt.type_votes[TARGET_UBOX];
 
-                    if (liveT.wall_count == 3) {
-                        tt.target.type = TARGET_UBOX;
-                    } else if (vUbox >= 2 && vUbox + 4 >= vCorner && vUbox >= vWall && vUbox >= vSolo) {
-                        // Jakmile je U-box potvrzený, bliknutí na 2 stěny ho nesmí shodit na L-roh!
-                        tt.target.type = TARGET_UBOX;
-                    } else if (liveT.wall_count == 2 && tt.target.type != TARGET_UBOX) {
+                    if (liveT.wall_count == 2) {
                         tt.target.type = TARGET_CORNER;
-                    } else if (tt.hits <= 2 && tt.target.type != TARGET_UBOX) {
+                    } else if (tt.hits <= 2) {
                         tt.target.type = liveT.type;
                     } else if (vCorner >= 3 && vCorner >= vWall && vCorner >= vSolo) {
                         tt.target.type = TARGET_CORNER;
                     } else if (vWall >= 3 && vWall >= vSolo) {
                         tt.target.type = TARGET_WALL;
-                    } else if (vSolo >= vWall + 2 && vSolo >= vCorner + 2 && vSolo >= vUbox + 2) {
+                    } else if (vSolo >= vWall + 2 && vSolo >= vCorner + 2) {
                         tt.target.type = TARGET_SOLO;
                     }
 
@@ -2177,18 +1977,14 @@ public:
                     tt.target.box = stabBox;
                     tt.target.candle_x = (1.0f - alpha) * tt.target.candle_x + alpha * liveT.candle_x;
                     tt.target.candle_y = (1.0f - alpha) * tt.target.candle_y + alpha * liveT.candle_y;
-                    // U uzamčeného U-boxu nezkresluj waypoint a směr nájezdu snímkem, který viděl jen 2 stěny
-                    bool updateApproach = (tt.target.type != TARGET_UBOX) || (liveT.wall_count == 3);
-                    if (updateApproach) {
-                        tt.target.waypoint_x = (1.0f - alpha) * tt.target.waypoint_x + alpha * liveT.waypoint_x;
-                        tt.target.waypoint_y = (1.0f - alpha) * tt.target.waypoint_y + alpha * liveT.waypoint_y;
-                        tt.target.approach_dx = (1.0f - alpha) * tt.target.approach_dx + alpha * liveT.approach_dx;
-                        tt.target.approach_dy = (1.0f - alpha) * tt.target.approach_dy + alpha * liveT.approach_dy;
-                        float aLen = hypotf(tt.target.approach_dx, tt.target.approach_dy);
-                        if (aLen > 0.01f) {
-                            tt.target.approach_dx /= aLen;
-                            tt.target.approach_dy /= aLen;
-                        }
+                    tt.target.waypoint_x = (1.0f - alpha) * tt.target.waypoint_x + alpha * liveT.waypoint_x;
+                    tt.target.waypoint_y = (1.0f - alpha) * tt.target.waypoint_y + alpha * liveT.waypoint_y;
+                    tt.target.approach_dx = (1.0f - alpha) * tt.target.approach_dx + alpha * liveT.approach_dx;
+                    tt.target.approach_dy = (1.0f - alpha) * tt.target.approach_dy + alpha * liveT.approach_dy;
+                    float aLen = hypotf(tt.target.approach_dx, tt.target.approach_dy);
+                    if (aLen > 0.01f) {
+                        tt.target.approach_dx /= aLen;
+                        tt.target.approach_dy /= aLen;
                     }
                     tt.target.travel_dist_mm = hypotf(tt.target.waypoint_x, tt.target.waypoint_y);
                     tt.target.is_visible = true;
@@ -2198,46 +1994,6 @@ public:
                     if (tt.target.type == TARGET_SOLO) {
                         if (stabBox.span_mm < 160.0f || stabBox.is_solo_candle) {
                             tt.target.wall_count = 0;
-                        }
-                    } else if (tt.target.type == TARGET_UBOX) {
-                        tt.target.wall_count = 3;
-                        if (liveT.wall_count == 3) {
-                            if (tt.target.walls[2].length_mm < 30.0f) {
-                                for (int w = 0; w < 3; w++) tt.target.walls[w] = liveT.walls[w];
-                            } else {
-                                // walls[0] je zadní stěna; walls[1], walls[2] spárujeme podle středů
-                                TargetDetail liveOrd = liveT;
-                                float m1x = (tt.target.walls[1].x1 + tt.target.walls[1].x2) * 0.5f;
-                                float m1y = (tt.target.walls[1].y1 + tt.target.walls[1].y2) * 0.5f;
-                                float m2x = (tt.target.walls[2].x1 + tt.target.walls[2].x2) * 0.5f;
-                                float m2y = (tt.target.walls[2].y1 + tt.target.walls[2].y2) * 0.5f;
-                                float l1x = (liveT.walls[1].x1 + liveT.walls[1].x2) * 0.5f;
-                                float l1y = (liveT.walls[1].y1 + liveT.walls[1].y2) * 0.5f;
-                                float l2x = (liveT.walls[2].x1 + liveT.walls[2].x2) * 0.5f;
-                                float l2y = (liveT.walls[2].y1 + liveT.walls[2].y2) * 0.5f;
-                                if (hypotf(m1x - l2x, m1y - l2y) + hypotf(m2x - l1x, m2y - l1y) <
-                                    hypotf(m1x - l1x, m1y - l1y) + hypotf(m2x - l2x, m2y - l2y)) {
-                                    liveOrd.walls[1] = liveT.walls[2];
-                                    liveOrd.walls[2] = liveT.walls[1];
-                                }
-                                for (int w = 0; w < 3; w++) {
-                                    float s1x = tt.target.walls[w].x1, s1y = tt.target.walls[w].y1;
-                                    float e1x = tt.target.walls[w].x2, e1y = tt.target.walls[w].y2;
-                                    float s2x = liveOrd.walls[w].x1, s2y = liveOrd.walls[w].y1;
-                                    float e2x = liveOrd.walls[w].x2, e2y = liveOrd.walls[w].y2;
-                                    if (hypotf(s1x - e2x, s1y - e2y) + hypotf(e1x - s2x, e1y - s2y) <
-                                        hypotf(s1x - s2x, s1y - s2y) + hypotf(e1x - e2x, e1y - e2y)) {
-                                        float tx = s2x; s2x = e2x; e2x = tx;
-                                        float ty = s2y; s2y = e2y; e2y = ty;
-                                    }
-                                    tt.target.walls[w].x1 = (1.0f - alpha) * s1x + alpha * s2x;
-                                    tt.target.walls[w].y1 = (1.0f - alpha) * s1y + alpha * s2y;
-                                    tt.target.walls[w].x2 = (1.0f - alpha) * e1x + alpha * e2x;
-                                    tt.target.walls[w].y2 = (1.0f - alpha) * e1y + alpha * e2y;
-                                    tt.target.walls[w].length_mm = hypotf(tt.target.walls[w].x2 - tt.target.walls[w].x1,
-                                                                         tt.target.walls[w].y2 - tt.target.walls[w].y1);
-                                }
-                            }
                         }
                     } else if (tt.target.type == TARGET_CORNER) {
                         tt.target.wall_count = 2;
@@ -2359,7 +2115,7 @@ public:
                     tt.hits = 1;
                     tt.missed = 0;
                     tt.active = true;
-                    tt.type_votes[0] = 0; tt.type_votes[1] = 0; tt.type_votes[2] = 0; tt.type_votes[3] = 0;
+                    tt.type_votes[0] = 0; tt.type_votes[1] = 0; tt.type_votes[2] = 0;
                     tt.type_votes[liveT.type] = 1;
                     matchedTracked[emptyIdx] = true;
                 }
@@ -2431,10 +2187,9 @@ public:
                     int cappedHits = (tt.hits < 20) ? tt.hits : 20;
                     float score = cappedHits * 2.0f;
 
-                    // 2. Bonus za ověřený tvar se stěnami (3 kolmé stěny U-boxu se vzájemně silně potvrzují!)
-                    if (tt.target.type == TARGET_UBOX)        score += 55.0f;
-                    else if (tt.target.type == TARGET_CORNER) score += 35.0f;
-                    else if (tt.target.type == TARGET_WALL)   score += 25.0f;
+                    // 2. Bonus za ověřený tvar se stěnami (CORNER pokrývá i 2 viděné stěny U-boxu)
+                    if (tt.target.type == TARGET_CORNER)    score += 35.0f;
+                    else if (tt.target.type == TARGET_WALL) score += 25.0f;
 
                     // 3. Penalizace za vzdálenost od robota (1 m -> -25 b, 2.1 m -> -52.5 b)
                     score -= (distMm / 1000.0f) * 25.0f;
