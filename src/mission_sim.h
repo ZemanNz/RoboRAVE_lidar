@@ -6,6 +6,7 @@
 #include <stdarg.h>
 #include "d200_types.h"
 #include "robot_uart_protocol.h"
+#include "wifi_protocol.h"
 
 // ============================================================
 //  mission_sim.h
@@ -394,6 +395,109 @@ public:
         sendState(out);
     }
 
+    // Naplní pevnou binární strukturu pro ultrarychlý 1-paketový UDP přenos přes Wi-Fi
+    void fillWifiPacket(SimWifiPacket& p) const {
+        memset(&p, 0, sizeof(p));
+        p.magic     = SIM_WIFI_MAGIC;
+        p.mode      = (_mode == Mode::LIDAR) ? 1 : 0;
+        p.state     = (uint8_t)_state;
+        p.done      = (uint8_t)(_candleCount - remaining());
+        p.total     = (uint8_t)_candleCount;
+        p.realOn    = _realEnabled ? 1 : 0;
+        p.rbcxOk    = _rbcxOk ? 1 : 0;
+        p.gyroOk    = _rbcxGyroOk ? 1 : 0;
+        p.hasVia    = _hasVia ? 1 : 0;
+        p.lfov180   = _rawFovLimited ? 1 : 0;
+        p.ancLocked = _anchorsLocked ? 1 : 0;
+        p.ancPairs  = (uint8_t)_anchorPairs;
+        p.targetId  = (_target >= 0) ? (int8_t)_candles[_target].id : -1;
+        p.step      = (uint16_t)_stepNo;
+        p.scans     = (uint16_t)(_lidarScans & 0xFFFF);
+        p.logSeq    = _logSeq;
+
+        p.robotX = _pose.x;  p.robotY = _pose.y;  p.robotH = _pose.h;
+        p.startX = _start.x; p.startY = _start.y; p.startH = _start.h;
+        if (_target >= 0) waypointFor(_target, p.twpX, p.twpY);
+        p.viaX   = _viaX;    p.viaY   = _viaY;
+        p.scale  = _scale;
+        p.ryaw   = _rbcxYaw;
+        p.rdist  = _rbcxDist;
+        p.fps    = _lidarFps;
+        p.lrange = _rawRangeMm;
+        p.loff   = _rawAngleOffset;
+
+        p.locX    = _locX;
+        p.locY    = _locY;
+        p.locDeg  = _locDeg;
+        p.locConf = _locConf;
+
+        p.candCount = (uint8_t)((_candleCount < SIM_WIFI_MAX_CANDS) ? _candleCount : SIM_WIFI_MAX_CANDS);
+        for (int i = 0; i < p.candCount; i++) {
+            float wx, wy;
+            waypointFor(i, wx, wy);
+            p.cands[i].id   = (int8_t)_candles[i].id;
+            p.cands[i].type = (uint8_t)_candles[i].type;
+            p.cands[i].ext  = _candles[i].extinguished ? 1 : 0;
+            p.cands[i].x    = (int16_t)lroundf(_candles[i].x);
+            p.cands[i].y    = (int16_t)lroundf(_candles[i].y);
+            p.cands[i].wpx  = (int16_t)lroundf(wx);
+            p.cands[i].wpy  = (int16_t)lroundf(wy);
+        }
+
+        p.wallCount = (uint8_t)((_wallCount < SIM_WIFI_MAX_WALLS) ? _wallCount : SIM_WIFI_MAX_WALLS);
+        for (int i = 0; i < p.wallCount; i++) {
+            p.walls[i].x1 = (int16_t)lroundf(_walls[i].x1);
+            p.walls[i].y1 = (int16_t)lroundf(_walls[i].y1);
+            p.walls[i].x2 = (int16_t)lroundf(_walls[i].x2);
+            p.walls[i].y2 = (int16_t)lroundf(_walls[i].y2);
+        }
+
+        // Statická mapa (GlobalFieldMap) — pokud se ještě ustaluje, předběžně použij živé TOP 4
+        const TargetDetail* smSrc = (_staticCount > 0) ? _staticMapTargets : _live;
+        int smN = (_staticCount > 0) ? _staticCount : _liveCount;
+        if (smN > SIM_WIFI_MAX_CANDS) smN = SIM_WIFI_MAX_CANDS;
+        p.smCandCount = (uint8_t)smN;
+        int smW = 0;
+        for (int i = 0; i < smN; i++) {
+            p.smCands[i].x    = (int16_t)lroundf(smSrc[i].candle_x);
+            p.smCands[i].y    = (int16_t)lroundf(smSrc[i].candle_y);
+            p.smCands[i].wpx  = (int16_t)lroundf(smSrc[i].waypoint_x);
+            p.smCands[i].wpy  = (int16_t)lroundf(smSrc[i].waypoint_y);
+            p.smCands[i].type = (uint8_t)smSrc[i].type;
+            p.smCands[i].hits = (uint16_t)((smSrc[i].hits < 65535) ? smSrc[i].hits : 65535);
+            for (int w = 0; w < smSrc[i].wall_count && smW < SIM_WIFI_MAX_WALLS; w++) {
+                p.smWalls[smW].x1 = (int16_t)lroundf(smSrc[i].walls[w].x1);
+                p.smWalls[smW].y1 = (int16_t)lroundf(smSrc[i].walls[w].y1);
+                p.smWalls[smW].x2 = (int16_t)lroundf(smSrc[i].walls[w].x2);
+                p.smWalls[smW].y2 = (int16_t)lroundf(smSrc[i].walls[w].y2);
+                smW++;
+            }
+        }
+        p.smWallCount = (uint8_t)smW;
+
+        p.ancCount = (uint8_t)((_ancCount < SIM_WIFI_MAX_CANDS) ? _ancCount : SIM_WIFI_MAX_CANDS);
+        for (int i = 0; i < p.ancCount; i++) {
+            p.anchors[i].x = (int16_t)lroundf(_ancX[i]);
+            p.anchors[i].y = (int16_t)lroundf(_ancY[i]);
+        }
+
+        int rc = (_rawPreviewCount < SIM_WIFI_MAX_RAW) ? _rawPreviewCount : SIM_WIFI_MAX_RAW;
+        p.rawCount = (uint8_t)rc;
+        for (int i = 0; i < rc; i++) {
+            p.rawXY[i * 2]     = _rawX[i];
+            p.rawXY[i * 2 + 1] = _rawY[i];
+        }
+
+        strncpy(p.lastCmd, _lastCmd, sizeof(p.lastCmd) - 1);
+        strncpy(p.lastLog, _lastLogLine, sizeof(p.lastLog) - 1);
+    }
+
+    bool consumeDirty() {
+        if (!_dirty) return false;
+        _dirty = false;
+        return true;
+    }
+
     void flushLogs(Stream& out) {
         for (int i = 0; i < _logCount; i++) {
             out.print(F("{\"log\":\""));
@@ -448,6 +552,8 @@ private:
 
     char _logs[10][200];
     int _logCount = 0;
+    uint16_t _logSeq = 0;
+    char _lastLogLine[96] = "";
 
     bool _dirty = true;
     uint32_t _lastSendMs = 0;
@@ -463,13 +569,19 @@ private:
     float  _rbcxDist    = 0.0f;
 
     void logf(const char* fmt, ...) {
-        if (_logCount >= 10) return;
+        char tmp[200];
         va_list ap;
         va_start(ap, fmt);
-        vsnprintf(_logs[_logCount], sizeof(_logs[0]), fmt, ap);
+        vsnprintf(tmp, sizeof(tmp), fmt, ap);
         va_end(ap);
-        for (char* p = _logs[_logCount]; *p; p++) if (*p == '"' || *p == '\\') *p = '\'';
-        _logCount++;
+        for (char* p = tmp; *p; p++) if (*p == '"' || *p == '\\') *p = '\'';
+        _logSeq++;
+        strncpy(_lastLogLine, tmp, sizeof(_lastLogLine) - 1);
+        _lastLogLine[sizeof(_lastLogLine) - 1] = '\0';
+        if (_logCount < 10) {
+            strcpy(_logs[_logCount], tmp);
+            _logCount++;
+        }
     }
 
     // ---------- Generování stěn a waypointu ze svíček (pro MANUÁL) ----------

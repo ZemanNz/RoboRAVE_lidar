@@ -1,5 +1,6 @@
 #include <Arduino.h>
 #include <WiFi.h>
+#include <WiFiUdp.h>
 #include "d200_types.h"
 #include "d200_driver.h"
 #include "filter_pipeline.h"
@@ -24,12 +25,19 @@
 #define LIDAR_RX_PIN 13
 #define LIDAR_TX_PIN 10
 
-// Wi-Fi přístupový bod (bezdrátové připojení PC místo USB kabelu)
-static const char*    WIFI_AP_SSID = "Kybernoid27";
-static const char*    WIFI_AP_PASS = "12345678";
+// Wi-Fi přístupový bod:
+//   - UDP 3334: ultrarychlý 1-paketový binární přenos pro sim_viz.py --wifi (SimWifiPacket)
+//   - TCP 3333: stream pro lidar_viz.py --wifi (1-paketový BufferedStream)
+static const char*    WIFI_AP_SSID  = "Kybernoid27";
+static const char*    WIFI_AP_PASS  = "12345678";
 static const uint16_t WIFI_TCP_PORT = 3333;
 static WiFiServer     wifiServer(WIFI_TCP_PORT);
 static WiFiClient     wifiClient;
+static WiFiUDP        wifiUdp;
+static IPAddress      udpPeerIp;
+static uint16_t       udpPeerPort   = 0;
+static uint32_t       lastUdpTxMs   = 0;
+static SimWifiPacket  udpTxPkt;
 
 // Rychlý RAM buffer pro Wi-Fi / Serial: místo 100–1800 malých TCP paketů za snímek
 // složí celý JSON v RAM a odešle ho JEDNÍM voláním write() (< 1.5 ms, nulové zasekávání!)
@@ -188,26 +196,68 @@ static bool zkontrolujStop(Stream& port) {
     return false;
 }
 
-static void odesliSimStavTed() {
-    txBuf.begin(pcRawVystup());
-    sim.sendIfNeeded(txBuf);
-    txBuf.flushOut();
+static void odesliUdpStav(bool force = false) {
+    if (udpPeerPort == 0) return;
+    uint32_t now = millis();
+    if (!force && (now - lastUdpTxMs < 100)) return;
+    lastUdpTxMs = now;
+    sim.fillWifiPacket(udpTxPkt);
+    wifiUdp.beginPacket(udpPeerIp, udpPeerPort);
+    wifiUdp.write((const uint8_t*)&udpTxPkt, sizeof(udpTxPkt));
+    wifiUdp.endPacket();
+}
+
+static bool zkontrolujUdpStop() {
+    int pktLen = wifiUdp.parsePacket();
+    if (pktLen <= 0) return false;
+    char buf[64];
+    int n = wifiUdp.read(buf, sizeof(buf) - 1);
+    if (n <= 0) return false;
+    buf[n] = '\0';
+    while (n > 0 && (buf[n - 1] == '\r' || buf[n - 1] == '\n' || buf[n - 1] == ' ')) buf[--n] = '\0';
+    udpPeerIp = wifiUdp.remoteIP();
+    udpPeerPort = wifiUdp.remotePort();
+    if (strcmp(buf, "SIM STOP") == 0) {
+        posliDoRbcx(CMD_STOP);
+        sim.addLog("Nouzový STOP odeslán do RBCX (UDP)!");
+        odesliUdpStav(true);
+        return true;
+    }
+    return false;
+}
+
+static void odesliSimStavTed(bool forceUdp = false) {
+    if (udpPeerPort != 0) {
+        odesliUdpStav(forceUdp || sim.consumeDirty());
+    }
+    // USB Serial funguje vždy paralelně (když není připojený TCP klient)
+    if (!wifiClient || !wifiClient.connected()) {
+        txBuf.begin(Serial);
+        sim.sendIfNeeded(txBuf);
+        txBuf.flushOut();
+    } else {
+        txBuf.begin(wifiClient);
+        sim.sendIfNeeded(txBuf);
+        txBuf.flushOut();
+    }
 }
 
 static bool cekejNaHotovo(uint16_t id, uint32_t timeoutMs = 15000) {
     uint32_t t0 = millis();
     uint32_t lastUiMs = millis();
     while (millis() - t0 < timeoutMs) {
+        lidar.update(config);   // Udržuje LiDAR na 6.5 Hz i během pohybu (nezaplní se RX buffer!)
         aktualizujStavRbcx();
         obsluzWifiKlienta();
         if (zkontrolujStop(Serial)) return false;
         if (wifiClient && wifiClient.connected() && zkontrolujStop(wifiClient)) return false;
+        if (zkontrolujUdpStop()) return false;
 
-        // Průběžně posílej živé gyro/ujeto během jízdy, aby sim_viz.py přes Wi-Fi nezamrzal
-        if (simMode && millis() - lastUiMs >= 160) {
+        // Průběžně posílej živé gyro/ujeto během jízdy (1 UDP paket < 0.5 ms!)
+        if (simMode && millis() - lastUiMs >= 120) {
             lastUiMs = millis();
             sim.setRbcxStatus(rbcxPripojeno(), stav.gyroOk, stav.uhel, stav.ujetoMm);
-            odesliSimStavTed();
+            odesliSimStavTed(true);
         }
 
         if (stav.posledniId == id && stav.hotovo) {
@@ -215,7 +265,7 @@ static bool cekejNaHotovo(uint16_t id, uint32_t timeoutMs = 15000) {
                           id, stav.uhel, stav.ujetoMm);
             return true;
         }
-        delay(5);
+        delay(2);
     }
     Serial.printf("# [RBCX] Timeout na id=%u!\n", id);
     return false;
@@ -255,6 +305,7 @@ static bool cekejNaPauzu(uint32_t ms) {
         obsluzWifiKlienta();
         if (zkontrolujStop(Serial)) return false;
         if (wifiClient && wifiClient.connected() && zkontrolujStop(wifiClient)) return false;
+        if (zkontrolujUdpStop()) return false;
         delay(2);
     }
     return true;
@@ -488,8 +539,26 @@ static void obsluzPcStream(Stream& port, char* buf, int& idx) {
     }
 }
 
+static void obsluzUdp() {
+    int pktLen = wifiUdp.parsePacket();
+    while (pktLen > 0) {
+        char buf[128];
+        int n = wifiUdp.read(buf, sizeof(buf) - 1);
+        if (n > 0) {
+            buf[n] = '\0';
+            while (n > 0 && (buf[n - 1] == '\r' || buf[n - 1] == '\n')) buf[--n] = '\0';
+            udpPeerIp = wifiUdp.remoteIP();
+            udpPeerPort = wifiUdp.remotePort();
+            zpracujRadekPc(buf);
+            odesliUdpStav(true);
+        }
+        pktLen = wifiUdp.parsePacket();
+    }
+}
+
 static void obsluzPc() {
     obsluzWifiKlienta();
+    obsluzUdp();
     obsluzPcStream(Serial, rxLineUsb, rxIdxUsb);
     if (wifiClient && wifiClient.connected()) {
         obsluzPcStream(wifiClient, rxLineWifi, rxIdxWifi);
@@ -501,18 +570,19 @@ void setup() {
     Serial1.begin(UART_BAUD, SERIAL_8N1, UART_RX_PIN, UART_TX_PIN);
     delay(100);
 
-    // Wi-Fi AP pro bezdrátové připojení notebooku (192.168.4.1:3333)
+    // Wi-Fi AP pro bezdrátové připojení notebooku (UDP 3334 = sim_viz.py, TCP 3333 = lidar_viz.py)
     WiFi.mode(WIFI_AP);
     WiFi.softAP(WIFI_AP_SSID, WIFI_AP_PASS);
     WiFi.setSleep(false);
     WiFi.setTxPower(WIFI_POWER_19_5dBm);
     wifiServer.begin();
     wifiServer.setNoDelay(true);
+    wifiUdp.begin(WIFI_UDP_PORT);
 
     lidar.init();
     sim.begin();
-    Serial.printf("# [INIT] Kybernoid 27 | Wi-Fi AP '%s' (%s:%u) | range=2200 mm, offset=183°\n",
-                  WIFI_AP_SSID, WiFi.softAPIP().toString().c_str(), WIFI_TCP_PORT);
+    Serial.printf("# [INIT] Kybernoid 27 | Wi-Fi AP '%s' (%s UDP:%u TCP:%u) | offset=183°\n",
+                  WIFI_AP_SSID, WiFi.softAPIP().toString().c_str(), WIFI_UDP_PORT, WIFI_TCP_PORT);
 }
 
 void loop() {

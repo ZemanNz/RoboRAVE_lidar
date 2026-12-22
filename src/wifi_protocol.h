@@ -1,0 +1,110 @@
+#pragma once
+#include <Arduino.h>
+#include <stdint.h>
+
+// ============================================================================
+//  wifi_protocol.h
+//  Ultrarychlý binární UDP protokol pro sim_viz.py --wifi (port 3334)
+//  - Jedna pevná struktura (~680 B) = 1 jediný Wi-Fi UDP paket (< 1 ms!)
+//  - Žádné TCP zasekávání ani čekání na ACK, žádné formátování JSONu
+//  - Příkazy PC -> ESP32 chodí jako krátký textový UDP datagram ("SIM STEP"...)
+// ============================================================================
+
+#define WIFI_UDP_PORT       3334
+#define SIM_WIFI_MAGIC      0x5349  // "SI"
+#define SIM_WIFI_MAX_RAW    60      // max 60 živých bodů LiDARu (120 int16)
+#define SIM_WIFI_MAX_CANDS  4
+#define SIM_WIFI_MAX_WALLS  8
+
+#pragma pack(push, 1)
+
+struct WifiCand {
+    int8_t  id;
+    uint8_t type;
+    uint8_t ext;
+    int16_t x;
+    int16_t y;
+    int16_t wpx;
+    int16_t wpy;
+};
+
+struct WifiWall {
+    int16_t x1;
+    int16_t y1;
+    int16_t x2;
+    int16_t y2;
+};
+
+struct WifiSmCand {
+    int16_t  x;
+    int16_t  y;
+    int16_t  wpx;
+    int16_t  wpy;
+    uint8_t  type;
+    uint16_t hits;
+};
+
+struct WifiAnchor {
+    int16_t x;
+    int16_t y;
+};
+
+struct SimWifiPacket {
+    uint16_t magic;         // 0x5349
+    uint8_t  mode;          // 0=MANUAL, 1=LIDAR
+    uint8_t  state;         // Sim::State enum
+    uint8_t  done;
+    uint8_t  total;
+    uint8_t  realOn;
+    uint8_t  rbcxOk;
+    uint8_t  gyroOk;
+    uint8_t  hasVia;
+    uint8_t  lfov180;       // 1 = 180°, 0 = 360°
+    uint8_t  ancLocked;
+    uint8_t  ancPairs;
+    int8_t   targetId;
+    uint16_t step;
+    uint16_t scans;
+    uint16_t logSeq;        // inkrementuje se při každé nové log zprávě
+
+    float    robotX;
+    float    robotY;
+    float    robotH;
+    float    startX;
+    float    startY;
+    float    startH;
+    float    twpX;
+    float    twpY;
+    float    viaX;
+    float    viaY;
+    float    scale;
+    float    ryaw;
+    float    rdist;
+    float    fps;
+    float    lrange;
+    float    loff;
+
+    float    locX;
+    float    locY;
+    float    locDeg;
+    float    locConf;
+
+    uint8_t  candCount;
+    uint8_t  wallCount;
+    uint8_t  smCandCount;
+    uint8_t  smWallCount;
+    uint8_t  ancCount;
+    uint8_t  rawCount;
+
+    WifiCand   cands[SIM_WIFI_MAX_CANDS];
+    WifiWall   walls[SIM_WIFI_MAX_WALLS];
+    WifiSmCand smCands[SIM_WIFI_MAX_CANDS];
+    WifiWall   smWalls[SIM_WIFI_MAX_WALLS];
+    WifiAnchor anchors[SIM_WIFI_MAX_CANDS];
+    int16_t    rawXY[SIM_WIFI_MAX_RAW * 2];
+
+    char     lastCmd[32];
+    char     lastLog[96];
+};
+
+#pragma pack(pop)

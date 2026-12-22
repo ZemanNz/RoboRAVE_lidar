@@ -7,7 +7,7 @@
 #    - PC:      lokální Python simulátor (zrcadlí mission_sim.h) bez nutnosti ESP32
 #
 #  Spuštění:  python3 sim_viz.py [/dev/ttyUSB0] [921600]
-#             python3 sim_viz.py --wifi [192.168.4.1] [3333]
+#             python3 sim_viz.py --wifi [192.168.4.1] [3334]
 #             python3 sim_viz.py --local
 #
 #  Ovládání:
@@ -20,13 +20,13 @@
 #    Kolečko myši na svíčce = otočit stěnu/šipku o ±15°
 #    Pravý klik na svíčku = smazat svíčku
 # ============================================================
-import sys, json, math, time, socket
+import sys, json, math, time, socket, struct
 import pygame
 import serial
 from serial.tools import list_ports
 
-WIN_W, WIN_H = 1280, 980
-PANEL_W = 520
+WIN_W, WIN_H = 1320, 980
+PANEL_W = 560
 
 BG       = (18, 20, 24)
 PANEL_BG = (26, 29, 35)
@@ -58,66 +58,177 @@ STATE_CZ = {
 TYPE_CZ = {0: "volná", 1: "1 stěna", 2: "L-roh"}
 
 
+STATE_NAMES = [
+    "READY", "TURN_TO_VIA", "DRIVE_TO_VIA", "TURN_TO_WP", "DRIVE_TO_WP",
+    "TURN_TO_CANDLE", "APPROACH_CANDLE", "EXTINGUISH", "BACK_OFF", "DONE"
+]
+NEXT_TEXTS = [
+    "Vybrat nejbližší svíčku", "Otočit k objížďce (VIA)", "Objet stěnu na VIA",
+    "Otočit k nájezdové šipce", "Dojet na začátek šipky", "Natočit po šipce na svíčku",
+    "Dojet do kruhu (28 cm)", "Sfouknout svíčku (RBCX)", "Couvnout ven o 20 cm", "Mise hotová"
+]
+
+# Binární formát SimWifiPacket (musí přesně odpovídat src/wifi_protocol.h!)
+_UDP_HDR_FMT    = "<HBBBBBBBBBBBbHHH20f6B"
+_UDP_CAND_FMT   = "<bBBhhhh"
+_UDP_WALL_FMT   = "<hhhh"
+_UDP_SMCAND_FMT = "<hhhhBH"
+_UDP_ANC_FMT    = "<hh"
+_UDP_RAW_FMT    = "<120h"
+_UDP_TAIL_FMT   = "<32s96s"
+_UDP_PKT_SIZE   = (
+    struct.calcsize(_UDP_HDR_FMT)
+    + 4 * struct.calcsize(_UDP_CAND_FMT)
+    + 8 * struct.calcsize(_UDP_WALL_FMT)
+    + 4 * struct.calcsize(_UDP_SMCAND_FMT)
+    + 8 * struct.calcsize(_UDP_WALL_FMT)
+    + 4 * struct.calcsize(_UDP_ANC_FMT)
+    + struct.calcsize(_UDP_RAW_FMT)
+    + struct.calcsize(_UDP_TAIL_FMT)
+)
+
+
+def unpack_sim_wifi_packet(data):
+    if len(data) != _UDP_PKT_SIZE:
+        return None, 0, ""
+    off = 0
+    sz = struct.calcsize(_UDP_HDR_FMT)
+    hdr = struct.unpack_from(_UDP_HDR_FMT, data, off)
+    off += sz
+    if hdr[0] != 0x5349:
+        return None, 0, ""
+
+    (magic, mode_i, state_i, done, total, real_on, rbcx_ok, gyro_ok,
+     has_via, lfov180, anc_locked, anc_pairs, target_id,
+     step, scans, log_seq) = hdr[:16]
+    (rx, ry, rh, sx, sy, sh, twpx, twpy, viax, viay,
+     scale, ryaw, rdist, fps, lrange, loff,
+     locx, locy, locdeg, locconf) = hdr[16:36]
+    (cand_cnt, wall_cnt, sm_cand_cnt, sm_wall_cnt, anc_cnt, raw_cnt) = hdr[36:42]
+
+    cands = []
+    csz = struct.calcsize(_UDP_CAND_FMT)
+    for i in range(4):
+        cid, ctype, ext, cx, cy, wpx, wpy = struct.unpack_from(_UDP_CAND_FMT, data, off)
+        off += csz
+        if i < cand_cnt:
+            cands.append([cid, float(cx), float(cy), float(wpx), float(wpy), ext, ctype])
+
+    walls = []
+    wsz = struct.calcsize(_UDP_WALL_FMT)
+    for i in range(8):
+        x1, y1, x2, y2 = struct.unpack_from(_UDP_WALL_FMT, data, off)
+        off += wsz
+        if i < wall_cnt:
+            walls.append([float(x1), float(y1), float(x2), float(y2)])
+
+    sm_cands = []
+    smsz = struct.calcsize(_UDP_SMCAND_FMT)
+    for i in range(4):
+        x, y, wpx, wpy, ctype, hits = struct.unpack_from(_UDP_SMCAND_FMT, data, off)
+        off += smsz
+        if i < sm_cand_cnt:
+            sm_cands.append([float(x), float(y), ctype, float(wpx), float(wpy), hits])
+
+    sm_walls = []
+    for i in range(8):
+        x1, y1, x2, y2 = struct.unpack_from(_UDP_WALL_FMT, data, off)
+        off += wsz
+        if i < sm_wall_cnt:
+            sm_walls.append([float(x1), float(y1), float(x2), float(y2)])
+
+    anchors = []
+    asz = struct.calcsize(_UDP_ANC_FMT)
+    for i in range(4):
+        ax, ay = struct.unpack_from(_UDP_ANC_FMT, data, off)
+        off += asz
+        if i < anc_cnt:
+            anchors.append([float(ax), float(ay)])
+
+    raw_all = struct.unpack_from(_UDP_RAW_FMT, data, off)
+    off += struct.calcsize(_UDP_RAW_FMT)
+    raw = list(raw_all[:min(raw_cnt, 60) * 2])
+
+    cmd_b, log_b = struct.unpack_from(_UDP_TAIL_FMT, data, off)
+    last_cmd = cmd_b.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+    last_log = log_b.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+
+    st_name = STATE_NAMES[state_i] if 0 <= state_i < len(STATE_NAMES) else "READY"
+    next_txt = NEXT_TEXTS[state_i] if 0 <= state_i < len(NEXT_TEXTS) else "Další krok"
+
+    st = {
+        "sim": 1,
+        "mode": "LIDAR" if mode_i == 1 else "MANUAL",
+        "state": st_name,
+        "next": next_txt,
+        "step": step,
+        "cmd": last_cmd,
+        "robot": [rx, ry, rh],
+        "start": [sx, sy, sh],
+        "target": target_id,
+        "twp": [twpx, twpy],
+        "via": [has_via, viax, viay],
+        "done": done,
+        "total": total,
+        "cands": cands,
+        "walls": walls,
+        "live": [],
+        "raw": raw,
+        "lcands": [[c[0], c[1], c[2]] for c in sm_cands],
+        "lwalls": sm_walls,
+        "sm_cands": sm_cands,
+        "sm_walls": sm_walls,
+        "sm_anchors": anchors,
+        "sm_pose": [locx, locy, locdeg, anc_locked, anc_pairs, locconf],
+        "lrange": lrange,
+        "lfov": 180 if lfov180 else 360,
+        "loff": loff,
+        "fps": fps,
+        "scans": scans,
+        "field": [2400.0, 3500.0],
+        "real": real_on,
+        "scale": scale,
+        "rbcx": rbcx_ok,
+        "rgyro": gyro_ok,
+        "ryaw": ryaw,
+        "rdist": rdist,
+    }
+    return st, log_seq, last_log
+
+
 def get_wifi_target():
     if "--wifi" not in sys.argv:
         return None
     idx = sys.argv.index("--wifi")
     rest = [a for a in sys.argv[idx + 1:] if not a.startswith("-")]
     host = rest[0] if len(rest) > 0 else "192.168.4.1"
-    port = int(rest[1]) if len(rest) > 1 else 3333
+    port = int(rest[1]) if len(rest) > 1 else 3334
     return host, port
 
 
-class TcpLinePort:
-    """Drop-in náhrada za serial.Serial pro TCP připojení přes ESP32 Wi-Fi AP."""
-    def __init__(self, host, port, timeout=1.2):
-        self.host = host
-        self.port = port
-        self.sock = socket.create_connection((host, port), timeout=timeout)
-        self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+class UdpBinPort:
+    """Ultrarychlý neblokující UDP klient pro binární SimWifiPacket (0 zamrznutí!)."""
+    def __init__(self, host, port):
+        self.addr = (host, port)
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.setblocking(False)
-        self._buf = bytearray()
         self.is_open = True
 
-    def _pump(self):
-        if not self.is_open:
-            return
+    def send_cmd(self, cmd):
+        self.sock.sendto(cmd.encode("utf-8"), self.addr)
+
+    def recv_newest(self):
+        newest = None
         try:
             while True:
-                chunk = self.sock.recv(32768)
-                if not chunk:
-                    self.is_open = False
-                    break
-                self._buf.extend(chunk)
+                data, _ = self.sock.recvfrom(2048)
+                if len(data) == _UDP_PKT_SIZE:
+                    newest = data
         except BlockingIOError:
             pass
         except OSError:
-            self.is_open = False
-        # Ochrana proti zahlcení starými rámci
-        if len(self._buf) > 131072:
-            nl = self._buf.rfind(b"\n", 0, len(self._buf) - 16384)
-            if nl >= 0:
-                del self._buf[:nl + 1]
-
-    @property
-    def in_waiting(self):
-        self._pump()
-        return len(self._buf)
-
-    def read(self, n=1):
-        self._pump()
-        if not self._buf:
-            return b""
-        take = min(n, len(self._buf))
-        out = bytes(self._buf[:take])
-        del self._buf[:take]
-        return out
-
-    def write(self, data):
-        if not self.is_open:
-            raise OSError("TCP odpojeno")
-        self.sock.sendall(data)
-        return len(data)
+            pass
+        return newest
 
     def close(self):
         self.is_open = False
@@ -649,6 +760,8 @@ class SimViz:
         self.waiting_real = False
         self.rx_buf = b""
         self.last_reconnect = 0.0
+        self.last_udp_log_seq = 0
+        self.orig_static_map = None  # Původní statická mapa ze startovního SNAPSHOTu (levá mapka)
 
         self.field_w_mm, self.field_h_mm = 2400.0, 3500.0
         self.update_field_geometry()
@@ -721,17 +834,17 @@ class SimViz:
             self.add_log("Přepnuto na ZDROJ: LOKÁLNÍ (Python bez ESP32).", YELLOW)
             self.sync_local()
 
-    # ---------------- Serial / Wi-Fi TCP ----------------
+    # ---------------- Serial / Wi-Fi UDP ----------------
     def open_serial(self):
         if self.wifi_target:
             host, port = self.wifi_target
             try:
-                self.ser = TcpLinePort(host, port, timeout=3.0)
-                self.ser.write(b"SIM PING\n")
-                self.add_log(f"Připojeno přes Wi-Fi k {host}:{port}", GREEN)
+                self.ser = UdpBinPort(host, port)
+                self.ser.send_cmd("SIM PING")
+                self.add_log(f"Wi-Fi UDP připraveno ({host}:{port}, binární struktura {_UDP_PKT_SIZE} B)", GREEN)
             except Exception as e:
                 self.ser = None
-                self.add_log(f"Nelze se připojit na Wi-Fi {host}:{port}: {e}", RED)
+                self.add_log(f"Nelze otevřít UDP {host}:{port}: {e}", RED)
             return
         try:
             self.ser = serial.Serial(self.port, self.baud, timeout=0)
@@ -742,6 +855,16 @@ class SimViz:
             self.add_log(f"Nelze otevřít {self.port}: {e}", RED)
 
     def send(self, cmd):
+        # Při SNAPSHOTu si zmrazíme PŮVODNÍ statickou mapu pro porovnání vedle AKTUALIZOVANÉ
+        if cmd == "SIM SNAP" and self.state:
+            self.orig_static_map = {
+                "cands": [list(c) for c in self.state.get("sm_cands", [])],
+                "walls": [list(w) for w in self.state.get("sm_walls", [])],
+                "anchors": [list(a) for a in self.state.get("sm_anchors", [])],
+            }
+        elif cmd in ("SIM RESET", "SIM CLEAR", "SIM RESETMAP"):
+            self.orig_static_map = None
+
         if self.local_mode:
             self.local_sim.handle_cmd(cmd)
             self.sync_local()
@@ -750,27 +873,29 @@ class SimViz:
             self.add_log("ESP32 není připojeno – přepni na ZDROJ: PC (klávesa L).", RED)
             return
         try:
-            self.ser.write((cmd + "\n").encode())
+            if isinstance(self.ser, UdpBinPort):
+                self.ser.send_cmd(cmd)
+            else:
+                self.ser.write((cmd + "\n").encode())
         except Exception as e:
             self.add_log(f"Chyba zápisu: {e}", RED)
 
     def read_serial(self):
         if not self.ser:
-            if self.wifi_target and (time.time() - self.last_reconnect) >= 2.0:
-                self.last_reconnect = time.time()
-                self.open_serial()
             return
-        if hasattr(self.ser, "is_open") and not self.ser.is_open:
-            try:
-                self.ser.close()
-            except Exception:
-                pass
-            self.ser = None
-            self.rx_buf = b""
-            self.waiting_real = False
-            self.last_reconnect = time.time()
-            self.add_log("Wi-Fi spojení přerušeno – zkouším znovu připojit...", YELLOW)
+        if isinstance(self.ser, UdpBinPort):
+            raw_pkt = self.ser.recv_newest()
+            if raw_pkt is not None:
+                st, log_seq, last_log = unpack_sim_wifi_packet(raw_pkt)
+                if st is not None:
+                    if log_seq != self.last_udp_log_seq and last_log:
+                        self.last_udp_log_seq = log_seq
+                        col = RED if last_log.startswith("POZOR") else (
+                              GREEN if ("KOTVY" in last_log or "NOVÁ SVÍČKA" in last_log or "MAPA AKTUALIZ" in last_log) else TEXT)
+                        self.add_log(last_log, col)
+                    self.on_state(st)
             return
+
         try:
             n = self.ser.in_waiting
             if n:
@@ -1120,59 +1245,36 @@ class SimViz:
             self.scr.blit(self.f_s.render(wl, True, col), (log_area.left + 64, ly))
             ly += 17
 
-        # Obdélníková kumulativní statická mapa z ESP32 (kotvy + svíčky + stěny + živé body)
-        self.draw_static_map_panel(pygame.Rect(16, radar_top, PANEL_W - 32, radar_h), st)
+        # Dvě obdélníkové statické mapy vedle sebe: vlevo PŮVODNÍ (SNAPSHOT), vpravo AKTUALIZOVANÁ (ŽIVĚ)
+        gap = 8
+        half_w = (PANEL_W - 32 - gap) // 2
+        self.draw_dual_static_maps(
+            pygame.Rect(16, radar_top, half_w, radar_h),
+            pygame.Rect(16 + half_w + gap, radar_top, half_w, radar_h),
+            st,
+        )
 
-    def draw_static_map_panel(self, rect, st):
+    def _draw_one_static_map(self, rect, title, title_col, cands, walls, anchors,
+                             loc_pose, raw_pts, bounds, empty_msg=None):
         pygame.draw.rect(self.scr, (14, 22, 18), rect, border_radius=8)
         pygame.draw.rect(self.scr, (60, 82, 72), rect, 1, border_radius=8)
+        self.scr.blit(self.f_s.render(title, True, title_col), (rect.left + 8, rect.top + 5))
 
-        fps = float(st.get("fps", 0.0)) if st else 0.0
-        sm_pose = st.get("sm_pose", [0.0, 0.0, 0.0, 0, 0, 0.0]) if st else [0.0, 0.0, 0.0, 0, 0, 0.0]
-        loc_x, loc_y, loc_deg = float(sm_pose[0]), float(sm_pose[1]), float(sm_pose[2])
-        anc_locked = bool(sm_pose[3]) if len(sm_pose) > 3 else False
-        anc_pairs = int(sm_pose[4]) if len(sm_pose) > 4 else 0
-        loc_conf = float(sm_pose[5]) if len(sm_pose) > 5 else 0.0
-
-        sm_cands = st.get("sm_cands", []) if st else []
-        sm_walls = st.get("sm_walls", []) if st else []
-        sm_anchors = st.get("sm_anchors", []) if st else []
-
-        # Pokud se statická mapa ještě ustaluje, zobrazíme předběžně živé TOP 4 cíle
-        using_static = len(sm_cands) > 0
-        draw_cands = sm_cands if using_static else (st.get("lcands", []) if st else [])
-        draw_walls = sm_walls if using_static else (st.get("lwalls", []) if st else [])
-
-        status_txt = f"kotvy {'ZAMČ.' if anc_locked else 'čekají'} ({anc_pairs}) {int(loc_conf*100)}%"
-        hdr = self.f_s.render(
-            f"STATICKÁ MAPA (ESP32) | {status_txt} | {fps:.1f} Hz",
-            True, ACCENT if anc_locked else YELLOW
-        )
-        self.scr.blit(hdr, (rect.left + 10, rect.top + 6))
-
-        inner = pygame.Rect(rect.left + 8, rect.top + 26, rect.width - 16, rect.height - 34)
+        inner = pygame.Rect(rect.left + 6, rect.top + 24, rect.width - 12, rect.height - 30)
         pygame.draw.rect(self.scr, (20, 34, 26), inner, border_radius=4)
         pygame.draw.rect(self.scr, (48, 72, 58), inner, 1, border_radius=4)
 
-        # Automatické hranice obdélníkové mapy (v souřadnicích startu, 0,0 = start robota)
-        xs = [0.0, loc_x, -1000.0, 1000.0]
-        ys = [-200.0, loc_y, 2200.0]
-        for c in draw_cands:
-            xs.append(float(c[0])); ys.append(float(c[1]))
-        for a in sm_anchors:
-            xs.append(float(a[0])); ys.append(float(a[1]))
-        min_x, max_x = min(xs) - 250.0, max(xs) + 250.0
-        min_y, max_y = min(ys) - 200.0, max(ys) + 250.0
+        min_x, max_x, min_y, max_y = bounds
         span_x = max(1200.0, max_x - min_x)
         span_y = max(1200.0, max_y - min_y)
-        sc = min((inner.width - 16) / span_x, (inner.height - 16) / span_y)
+        sc = min((inner.width - 12) / span_x, (inner.height - 12) / span_y)
         mid_x = 0.5 * (min_x + max_x)
         mid_y = 0.5 * (min_y + max_y)
 
         def m2s(wx, wy):
             return int(inner.centerx + (wx - mid_x) * sc), int(inner.centery - (wy - mid_y) * sc)
 
-        # Čtvercová mřížka po 500 mm
+        # Čtvercová mřížka po 500 mm (jako spodní statická mapa v lidar_viz.py)
         gx0 = int(math.floor(min_x / 500.0)) * 500
         gx1 = int(math.ceil(max_x / 500.0)) * 500
         gy0 = int(math.floor(min_y / 500.0)) * 500
@@ -1180,80 +1282,138 @@ class SimViz:
         for gx in range(gx0, gx1 + 1, 500):
             px, _ = m2s(gx, 0)
             if inner.left < px < inner.right:
-                col = (52, 82, 66) if gx == 0 else (34, 54, 42)
-                pygame.draw.line(self.scr, col, (px, inner.top), (px, inner.bottom), 1)
+                pygame.draw.line(self.scr, (52, 82, 66) if gx == 0 else (34, 54, 42),
+                                 (px, inner.top), (px, inner.bottom), 1)
         for gy in range(gy0, gy1 + 1, 500):
             _, py = m2s(0, gy)
             if inner.top < py < inner.bottom:
-                col = (52, 82, 66) if gy == 0 else (34, 54, 42)
-                pygame.draw.line(self.scr, col, (inner.left, py), (inner.right, py), 1)
+                pygame.draw.line(self.scr, (52, 82, 66) if gy == 0 else (34, 54, 42),
+                                 (inner.left, py), (inner.right, py), 1)
 
-        if self.local_mode:
-            msg = self.f_s.render("Režim PC (bez připojeného LiDARu)", True, DIM)
+        if empty_msg:
+            msg = self.f_s.render(empty_msg, True, DIM)
             self.scr.blit(msg, msg.get_rect(center=inner.center))
             return
 
-        # 1. Slabá síť zamčených kotev (bez alokace SRCALPHA Surface v každém snímku!)
-        if len(sm_anchors) >= 2:
-            for i in range(len(sm_anchors)):
-                for j in range(i + 1, len(sm_anchors)):
-                    p1 = m2s(sm_anchors[i][0], sm_anchors[i][1])
-                    p2 = m2s(sm_anchors[j][0], sm_anchors[j][1])
+        # 1. Slabá zlatá síť kotev
+        if len(anchors) >= 2:
+            for i in range(len(anchors)):
+                for j in range(i + 1, len(anchors)):
+                    p1 = m2s(anchors[i][0], anchors[i][1])
+                    p2 = m2s(anchors[j][0], anchors[j][1])
                     if inner.collidepoint(p1) or inner.collidepoint(p2):
                         pygame.draw.line(self.scr, (78, 86, 46), p1, p2, 1)
-            for a in sm_anchors:
+            for a in anchors:
                 ap = m2s(a[0], a[1])
                 if inner.collidepoint(ap):
                     pygame.draw.polygon(self.scr, (180, 150, 55),
-                                        [(ap[0], ap[1] - 4), (ap[0] + 4, ap[1]),
-                                         (ap[0], ap[1] + 4), (ap[0] - 4, ap[1])], 1)
+                                        [(ap[0], ap[1] - 3), (ap[0] + 3, ap[1]),
+                                         (ap[0], ap[1] + 3), (ap[0] - 3, ap[1])], 1)
 
-        # 2. Aktuální surové body z LiDARu transformované do světové statické mapy
-        if st:
-            raw = st.get("raw", [])
+        # 2. Živé body LiDARu (jen v pravé aktualizované mapě)
+        loc_x, loc_y, loc_deg = loc_pose
+        if raw_pts:
             rad = math.radians(loc_deg)
             cs, sn = math.cos(rad), math.sin(rad)
-            for i in range(0, len(raw) - 1, 2):
-                lx, ly = float(raw[i]), float(raw[i + 1])
+            for i in range(0, len(raw_pts) - 1, 2):
+                lx, ly = float(raw_pts[i]), float(raw_pts[i + 1])
                 wx = loc_x + lx * cs + ly * sn
                 wy = loc_y - lx * sn + ly * cs
                 px, py = m2s(wx, wy)
                 if inner.collidepoint(px, py):
                     self.scr.blit(self._dot_surf(), (px - 2, py - 2))
 
-        # 3. Stěny ze statické mapy
-        for w in draw_walls:
+        # 3. Stěny
+        for w in walls:
             a = m2s(w[0], w[1])
             b = m2s(w[2], w[3])
             if inner.collidepoint(a) or inner.collidepoint(b):
-                pygame.draw.line(self.scr, WHITE, a, b, 3)
+                pygame.draw.line(self.scr, WHITE, a, b, 2)
 
-        # 4. Svíčky + nájezdové šipky ze statické mapy
-        for idx, c in enumerate(draw_cands):
+        # 4. Svíčky + nájezdové šipky
+        for idx, c in enumerate(cands):
             cp = m2s(c[0], c[1])
             if not inner.collidepoint(cp):
                 continue
             if len(c) >= 5:
                 wp = m2s(c[3], c[4])
                 pygame.draw.line(self.scr, ACCENT, wp, cp, 2)
-                pygame.draw.circle(self.scr, ACCENT, wp, 3)
-            pygame.draw.circle(self.scr, ORANGE, cp, 6)
+                pygame.draw.circle(self.scr, ACCENT, wp, 2)
+            pygame.draw.circle(self.scr, ORANGE, cp, 5)
             pygame.draw.circle(self.scr, YELLOW, cp, 2)
-            hits_txt = f" ({c[5]}×)" if len(c) >= 6 else ""
-            lbl = self.f_s.render(f"#{idx+1}{hits_txt}", True, TEXT)
-            self.scr.blit(lbl, (cp[0] + 7, cp[1] - 8))
+            lbl = self.f_s.render(f"#{idx+1}", True, TEXT)
+            self.scr.blit(lbl, (cp[0] + 6, cp[1] - 7))
 
-        # 5. Start (0,0) a živá lokalizovaná poloha robota
+        # 5. Start (0,0) + robot
         sp = m2s(0.0, 0.0)
         if inner.collidepoint(sp):
-            pygame.draw.circle(self.scr, (110, 125, 140), sp, 6, 1)
+            pygame.draw.circle(self.scr, (110, 125, 140), sp, 5, 1)
         rp = m2s(loc_x, loc_y)
         if inner.collidepoint(rp):
             hr = math.radians(loc_deg)
             fx, fy = math.sin(hr), -math.cos(hr)
-            pygame.draw.circle(self.scr, ROBOT_C, rp, 8)
-            pygame.draw.circle(self.scr, WHITE, rp, 8, 1)
-            pygame.draw.line(self.scr, YELLOW, rp, (int(rp[0] + fx * 15), int(rp[1] + fy * 15)), 2)
+            pygame.draw.circle(self.scr, ROBOT_C, rp, 6)
+            pygame.draw.circle(self.scr, WHITE, rp, 6, 1)
+            pygame.draw.line(self.scr, YELLOW, rp, (int(rp[0] + fx * 12), int(rp[1] + fy * 12)), 2)
+
+    def draw_dual_static_maps(self, rect_left, rect_right, st):
+        fps = float(st.get("fps", 0.0)) if st else 0.0
+        sm_pose = st.get("sm_pose", [0.0, 0.0, 0.0, 0, 0, 0.0]) if st else [0.0, 0.0, 0.0, 0, 0, 0.0]
+        loc_x, loc_y, loc_deg = float(sm_pose[0]), float(sm_pose[1]), float(sm_pose[2])
+        anc_locked = bool(sm_pose[3]) if len(sm_pose) > 3 else False
+        loc_conf = float(sm_pose[5]) if len(sm_pose) > 5 else 0.0
+
+        sm_cands = st.get("sm_cands", []) if st else []
+        sm_walls = st.get("sm_walls", []) if st else []
+        sm_anchors = st.get("sm_anchors", []) if st else []
+        raw_pts = st.get("raw", []) if st else []
+
+        # Společné hranice pro obě mapy (snadné přímé porovnání 1:1!)
+        xs = [0.0, loc_x, -1000.0, 1000.0]
+        ys = [-200.0, loc_y, 2200.0]
+        for c in sm_cands:
+            xs.append(float(c[0])); ys.append(float(c[1]))
+        if self.orig_static_map:
+            for c in self.orig_static_map["cands"]:
+                xs.append(float(c[0])); ys.append(float(c[1]))
+        bounds = (min(xs) - 220.0, max(xs) + 220.0, min(ys) - 180.0, max(ys) + 220.0)
+
+        if self.local_mode:
+            self._draw_one_static_map(rect_left, "PŮVODNÍ (SNAPSHOT)", DIM, [], [], [], (0, 0, 0), [], bounds, "Režim PC")
+            self._draw_one_static_map(rect_right, "AKTUALIZOVANÁ (ŽIVĚ)", DIM, [], [], [], (0, 0, 0), [], bounds, "Režim PC")
+            return
+
+        # Levá mapa: původní statická mapa ze startovního SNAPSHOTu
+        if self.orig_static_map and self.orig_static_map["cands"]:
+            self._draw_one_static_map(
+                rect_left,
+                f"PŮVODNÍ ({len(self.orig_static_map['cands'])} cílů)",
+                YELLOW,
+                self.orig_static_map["cands"],
+                self.orig_static_map["walls"],
+                self.orig_static_map["anchors"],
+                (0.0, 0.0, 0.0),
+                [],
+                bounds,
+            )
+        else:
+            self._draw_one_static_map(
+                rect_left, "PŮVODNÍ (čeká na SNAP)", DIM, [], [], [], (0.0, 0.0, 0.0), [], bounds, "Stiskni SNAPSHOT (S)"
+            )
+
+        # Pravá mapa: živě aktualizovaná statická mapa z ESP32 + kotvy + aktuální body
+        r_title = f"AKTUAL. | {'KOTVY' if anc_locked else 'čeká'} {int(loc_conf*100)}% | {fps:.1f}Hz"
+        self._draw_one_static_map(
+            rect_right,
+            r_title,
+            ACCENT if anc_locked else YELLOW,
+            sm_cands,
+            sm_walls,
+            sm_anchors,
+            (loc_x, loc_y, loc_deg),
+            raw_pts,
+            bounds,
+        )
 
     def _dot_surf(self):
         if not hasattr(self, "_cached_dot"):
@@ -1374,7 +1534,7 @@ class SimViz:
                 if not self.local_mode and self.state and self.state.get("real", 0) and self.state.get("rbcx", 0):
                     self.waiting_real = True
                 self.send("SIM STEP")
-            if not self.local_mode and self.ser and self.state is None and now - last_ping > 1.0:
+            if not self.local_mode and self.ser and (self.state is None or (isinstance(self.ser, UdpBinPort) and now - self.last_rx > 1.0)) and now - last_ping > 0.6:
                 last_ping = now
                 self.send("SIM PING")
 
