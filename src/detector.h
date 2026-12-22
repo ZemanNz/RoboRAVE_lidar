@@ -2163,6 +2163,8 @@ public:
     }
 
     // Získá potvrzené detailní cíle a optimální trasu hašení (počítáno 100% na ESP32)
+    // Výběr TOP 4 podle kombinovaného skóre (stabilita se stropem + tvar + vzdálenost + čerstvost)
+    // a rozestupu, aby vzdálený osamocený šum nebo duplikát nepřetlačil reálnou svíčku.
     void getStaticTargets(TargetDetail* outTargets, int& outCount,
                           int* outRoute, int& routeCount,
                           int minHits = 3) const
@@ -2171,33 +2173,67 @@ public:
         routeCount = 0;
 
         TargetDetail pool[MAX_TRACKED_BOXES];
-        int poolHits[MAX_TRACKED_BOXES];
+        float poolScore[MAX_TRACKED_BOXES];
         int poolCount = 0;
 
         for (int i = 0; i < MAX_TRACKED_BOXES; i++) {
-            if (_trackedTargets[i].active && _trackedTargets[i].hits >= minHits) {
+            const TrackedTarget& tt = _trackedTargets[i];
+            if (tt.active && tt.hits >= minHits) {
                 // Svíčka musí ležet před robotem v poli (Y >= 30 mm)
-                if (_trackedTargets[i].target.candle_y >= 30.0f) {
-                    pool[poolCount] = _trackedTargets[i].target;
-                    poolHits[poolCount] = _trackedTargets[i].hits;
+                if (tt.target.candle_y >= 30.0f) {
+                    float distMm = hypotf(tt.target.candle_x, tt.target.candle_y);
+
+                    // 1. Stabilita se stropem (po ~20 skenech už starý šum vzadu nezískává výhodu)
+                    int cappedHits = (tt.hits < 20) ? tt.hits : 20;
+                    float score = cappedHits * 2.0f;
+
+                    // 2. Bonus za ověřený tvar se stěnami (CORNER pokrývá i 2 viděné stěny U-boxu)
+                    if (tt.target.type == TARGET_CORNER)    score += 35.0f;
+                    else if (tt.target.type == TARGET_WALL) score += 25.0f;
+
+                    // 3. Penalizace za vzdálenost od robota (1 m -> -25 b, 2.1 m -> -52.5 b)
+                    score -= (distMm / 1000.0f) * 25.0f;
+
+                    // 4. Bonus za čerstvé potvrzení v posledním skenu
+                    if (tt.missed == 0) score += 10.0f;
+
+                    // 5. Penalizace na samém okraji dosahu (často zeď místnosti / odraz)
+                    if (distMm > 2000.0f) score -= 12.0f;
+
+                    pool[poolCount] = tt.target;
+                    poolScore[poolCount] = score;
                     poolCount++;
                 }
             }
         }
 
+        // Seřadit od nejvyššího skóre
         for (int a = 0; a < poolCount - 1; a++) {
             for (int b = a + 1; b < poolCount; b++) {
-                if (poolHits[b] > poolHits[a]) {
+                if (poolScore[b] > poolScore[a]) {
                     TargetDetail tmpT = pool[a]; pool[a] = pool[b]; pool[b] = tmpT;
-                    int tmpH = poolHits[a]; poolHits[a] = poolHits[b]; poolHits[b] = tmpH;
+                    float tmpS = poolScore[a]; poolScore[a] = poolScore[b]; poolScore[b] = tmpS;
                 }
             }
         }
 
-        outCount = (poolCount < MAX_DETECTED_BOXES) ? poolCount : MAX_DETECTED_BOXES;
-        for (int i = 0; i < outCount; i++) {
-            outTargets[i] = pool[i];
-            outTargets[i].id = i + 1;
+        // Vybrat max 4 vzájemně oddělené cíle (min. rozestup 450 mm proti duplikátům)
+        const float MIN_TARGET_SEP_MM = 450.0f;
+        for (int i = 0; i < poolCount && outCount < MAX_DETECTED_BOXES; i++) {
+            bool tooClose = false;
+            for (int k = 0; k < outCount; k++) {
+                float sep = hypotf(pool[i].candle_x - outTargets[k].candle_x,
+                                   pool[i].candle_y - outTargets[k].candle_y);
+                if (sep < MIN_TARGET_SEP_MM) {
+                    tooClose = true;
+                    break;
+                }
+            }
+            if (!tooClose) {
+                outTargets[outCount] = pool[i];
+                outTargets[outCount].id = outCount + 1;
+                outCount++;
+            }
         }
 
         // Výpočet optimální trasy hašení (Nearest Neighbor ze startu (0,0))
