@@ -92,7 +92,8 @@ public:
             const TargetDetail& td = targets[i];
             _port.print(F("{\"id\":")); _port.print(td.id);
             _port.print(F(",\"type\":"));
-            if (td.type == TARGET_CORNER) _port.print(F("\"ROH\""));
+            if (td.type == TARGET_UBOX) _port.print(F("\"U-BOX\""));
+            else if (td.type == TARGET_CORNER) _port.print(F("\"ROH\""));
             else if (td.type == TARGET_WALL) _port.print(F("\"STĚNA\""));
             else _port.print(F("\"VOLNÁ\""));
             _port.print(F(",\"candle\":["));

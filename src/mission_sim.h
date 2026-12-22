@@ -20,6 +20,7 @@
 //    - TARGET_SOLO   (0): volná svíčka bez stěn
 //    - TARGET_WALL   (1): 1 rovná deska 300 mm (150 mm za svíčkou)
 //    - TARGET_CORNER (2): L-roh ze 2 kolmých desek 300 mm (150 mm od obou stěn)
+//    - TARGET_UBOX   (3): U-box ze 3 desek 300 mm (otevřený směrem wallDeg)
 //    - Nájezdový bod (waypoint): konec šipky 380 mm od svíčky v otevřeném směru
 //    - Hašicí bod (v kruhu 400 mm): 200 mm od svíčky po šipce dovnitř
 // ============================================================
@@ -42,7 +43,7 @@ constexpr float DRIVE_SPEED_PCT   = 45.0f;    // svižný přejezd po poli
 constexpr float APPROACH_SPEED_PCT = 40.0f;   // svižný finální dojezd s LiDAR korekcí
 constexpr uint32_t EXTINGUISH_MS  = 2500;
 constexpr int   MAX_CANDLES       = 4;
-constexpr int   MAX_WALLS         = 8;
+constexpr int   MAX_WALLS         = 12;
 
 enum class Mode : uint8_t { MANUAL = 0, LIDAR = 1 };
 
@@ -132,6 +133,7 @@ inline const char* typeName(int t) {
     switch (t) {
         case TARGET_WALL:   return "u stěny";
         case TARGET_CORNER: return "v rohu";
+        case TARGET_UBOX:   return "U-box";
         default:            return "volná";
     }
 }
@@ -365,6 +367,19 @@ private:
                     _walls[_wallCount++] = {c.id, vx, vy, vx + sinf(a1) * WALL_LEN_MM, vy + cosf(a1) * WALL_LEN_MM};
                 if (_wallCount < MAX_WALLS)
                     _walls[_wallCount++] = {c.id, vx, vy, vx + sinf(a2) * WALL_LEN_MM, vy + cosf(a2) * WALL_LEN_MM};
+            } else if (c.type == TARGET_UBOX) {
+                c.fixedWp = true;
+                c.wpx = c.x + ux * WAYPOINT_DIST_MM;
+                c.wpy = c.y + uy * WAYPOINT_DIST_MM;
+                // U-box: zadní stěna 150 mm za svíčkou, dvě boční stěny 300 mm po stranách (±150 mm)
+                float half = WALL_LEN_MM * 0.5f;
+                float bx = c.x - ux * WALL_OFFSET_MM;
+                float by = c.y - uy * WALL_OFFSET_MM;
+                float vax = bx - tx * half, vay = by - ty * half;
+                float vbx = bx + tx * half, vby = by + ty * half;
+                if (_wallCount < MAX_WALLS) _walls[_wallCount++] = {c.id, vax, vay, vbx, vby};
+                if (_wallCount < MAX_WALLS) _walls[_wallCount++] = {c.id, vax, vay, vax + ux * WALL_LEN_MM, vay + uy * WALL_LEN_MM};
+                if (_wallCount < MAX_WALLS) _walls[_wallCount++] = {c.id, vbx, vby, vbx + ux * WALL_LEN_MM, vby + uy * WALL_LEN_MM};
             } else {
                 c.fixedWp = false;
             }
@@ -415,7 +430,7 @@ private:
         _wallsFromLidar = false;
         x = constrain(x, 0.0f, FIELD_W_MM);
         y = constrain(y, 0.0f, FIELD_H_MM);
-        type = constrain(type, 0, 2);
+        type = constrain(type, 0, 3);
         addCandleRaw(x, y, type, wallDeg, type != TARGET_SOLO, 0, 0);
         rebuildManualWalls();
         resetMission();
@@ -427,7 +442,7 @@ private:
         int idx = findNearestCandle(x, y);
         if (idx < 0) return;
         _wallsFromLidar = false;
-        _candles[idx].type = (_candles[idx].type + 1) % 3;
+        _candles[idx].type = (_candles[idx].type + 1) % 4;
         rebuildManualWalls();
         resetMission();
         logf("Svíčka #%d přepnuta na: %s (směr %.0f°).", _candles[idx].id, typeName(_candles[idx].type), _candles[idx].wallDeg);
@@ -471,15 +486,15 @@ private:
         if (_liveCount == 0) return false;
 
         // Shromáždíme všechny body soustavy v souřadnicích robota
-        float px[32], py[32];
+        float px[40], py[40];
         int pc = 0;
         for (int i = 0; i < _liveCount; i++) {
             const TargetDetail& t = _live[i];
-            if (pc < 32) { px[pc] = t.candle_x;   py[pc] = t.candle_y;   pc++; }
-            if (pc < 32) { px[pc] = t.waypoint_x; py[pc] = t.waypoint_y; pc++; }
+            if (pc < 40) { px[pc] = t.candle_x;   py[pc] = t.candle_y;   pc++; }
+            if (pc < 40) { px[pc] = t.waypoint_x; py[pc] = t.waypoint_y; pc++; }
             for (int w = 0; w < t.wall_count; w++) {
-                if (pc < 32) { px[pc] = t.walls[w].x1; py[pc] = t.walls[w].y1; pc++; }
-                if (pc < 32) { px[pc] = t.walls[w].x2; py[pc] = t.walls[w].y2; pc++; }
+                if (pc < 40) { px[pc] = t.walls[w].x1; py[pc] = t.walls[w].y1; pc++; }
+                if (pc < 40) { px[pc] = t.walls[w].x2; py[pc] = t.walls[w].y2; pc++; }
             }
         }
         if (pc == 0) return false;

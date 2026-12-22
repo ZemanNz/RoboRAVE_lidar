@@ -54,7 +54,7 @@ STATE_CZ = {
     "BACK_OFF": "Svíčka zhasnuta",
     "DONE": "MISE HOTOVÁ",
 }
-TYPE_CZ = {0: "volná", 1: "1 stěna", 2: "L-roh"}
+TYPE_CZ = {0: "volná", 1: "1 stěna", 2: "L-roh", 3: "U-box"}
 
 
 def get_serial_port():
@@ -186,6 +186,17 @@ class LocalMissionSim:
                 a2 = math.radians(c["wall_deg"] + 45.0)
                 self.walls.append([vx, vy, vx + math.sin(a1) * self.WALL_LEN_MM, vy + math.cos(a1) * self.WALL_LEN_MM])
                 self.walls.append([vx, vy, vx + math.sin(a2) * self.WALL_LEN_MM, vy + math.cos(a2) * self.WALL_LEN_MM])
+            elif c["type"] == 3:  # U-box (3 stěny)
+                c["fixed_wp"] = True
+                c["wpx"] = c["x"] + ux * self.WAYPOINT_DIST_MM
+                c["wpy"] = c["y"] + uy * self.WAYPOINT_DIST_MM
+                h = self.WALL_LEN_MM * 0.5
+                bx, by = c["x"] - ux * self.WALL_OFFSET_MM, c["y"] - uy * self.WALL_OFFSET_MM
+                vax, vay = bx - tx * h, by - ty * h
+                vbx, vby = bx + tx * h, by + ty * h
+                self.walls.append([vax, vay, vbx, vby])
+                self.walls.append([vax, vay, vax + ux * self.WALL_LEN_MM, vay + uy * self.WALL_LEN_MM])
+                self.walls.append([vbx, vby, vbx + ux * self.WALL_LEN_MM, vby + uy * self.WALL_LEN_MM])
             else:
                 c["fixed_wp"] = False
 
@@ -463,7 +474,7 @@ class LocalMissionSim:
         elif c == "TYPE" and len(parts) >= 4:
             idx = self._find_nearest(float(parts[2]), float(parts[3]))
             if idx >= 0:
-                self.candles[idx]["type"] = (self.candles[idx]["type"] + 1) % 3
+                self.candles[idx]["type"] = (self.candles[idx]["type"] + 1) % 4
                 self._rebuild_walls()
                 self.reset_mission()
                 cc = self.candles[idx]
@@ -1103,7 +1114,7 @@ class SimViz:
             self.waiting_real = False
             self.send("SIM STOP")
         elif b is self.btn_type:
-            self.add_type = (self.add_type + 1) % 3
+            self.add_type = (self.add_type + 1) % 4
         elif b is self.btn_place:
             self.place_mode = not self.place_mode
         elif b.cmd:
@@ -1182,6 +1193,8 @@ class SimViz:
                         self.add_type = 1
                     elif k == pygame.K_3:
                         self.add_type = 2
+                    elif k == pygame.K_4:
+                        self.add_type = 3
                     elif k == pygame.K_w and self.in_field(mouse):
                         wx, wy = self.s2w(*mouse)
                         self.send(f"SIM TYPE {wx:.0f} {wy:.0f}")
