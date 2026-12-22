@@ -146,12 +146,63 @@ public:
         logf("Simulátor připraven (MANUÁL, 4 svíčky se stěnami). Klikni DALŠÍ KROK.");
     }
 
-    // ---------- Data z LiDARu (souřadnice robota) ----------
+    // ---------- Data z LiDARu (souřadnice robota pro mini-radar) ----------
     void setLiveTargets(const TargetDetail* t, int n, float fps, uint32_t scans) {
         _liveCount = (n < MAX_CANDLES) ? n : MAX_CANDLES;
         for (int i = 0; i < _liveCount; i++) _live[i] = t[i];
         _lidarFps = fps;
         _lidarScans = scans;
+    }
+
+    // ---------- Data z kumulativní statické mapy GlobalFieldMap (souřadnice startu) ----------
+    void setStaticMapTargets(const TargetDetail* t, int n, uint32_t mapUpdates,
+                             bool anchorsLocked, int anchorPairs, float locConf) {
+        _staticCount = (n < MAX_CANDLES) ? n : MAX_CANDLES;
+        for (int i = 0; i < _staticCount; i++) _staticMapTargets[i] = t[i];
+        _staticMapUpdates = mapUpdates;
+        _anchorsLocked = anchorsLocked;
+        _anchorPairs = anchorPairs;
+        _locConf = locConf;
+    }
+
+    // Dorovnání pozice robota podle kotev (RobotLocalizer) + zpřesnění nezhasnutých cílů z GlobalFieldMap
+    void syncFromAnchors(float locX, float locY, float locDeg, int kMatched, float errMm) {
+        if (_mode != Mode::LIDAR) return;
+        float wx, wy;
+        robotToWorld(_start, locX, locY, wx, wy);
+        float wh = norm360(_start.h + locDeg);
+
+        float dPos = hypotf(wx - _pose.x, wy - _pose.y);
+        float dAng = fabsf(angleDiff(wh, _pose.h));
+        if (dPos <= 300.0f && dAng <= 35.0f && (dPos >= 15.0f || dAng >= 1.5f)) {
+            _pose.x = wx;
+            _pose.y = wy;
+            _pose.h = wh;
+            logf("KOTVY (%d cíle, chyba %.0f mm): pozice opravena o %.0f mm / %.1f°.",
+                 kMatched, errMm, dPos, dAng);
+            _dirty = true;
+        }
+
+        // Zpřesnění polohy nezhasnutých svíček z kumulativní statické mapy ("zblízka víme líp")
+        for (int s = 0; s < _staticCount; s++) {
+            float cx, cy, wpx, wpy;
+            robotToWorld(_start, _staticMapTargets[s].candle_x, _staticMapTargets[s].candle_y, cx, cy);
+            robotToWorld(_start, _staticMapTargets[s].waypoint_x, _staticMapTargets[s].waypoint_y, wpx, wpy);
+            for (int c = 0; c < _candleCount; c++) {
+                if (_candles[c].extinguished) continue;
+                if (hypotf(_candles[c].x - cx, _candles[c].y - cy) < 220.0f) {
+                    _candles[c].x = cx;
+                    _candles[c].y = cy;
+                    if (_staticMapTargets[s].type != TARGET_SOLO) {
+                        _candles[c].wpx = wpx;
+                        _candles[c].wpy = wpy;
+                        _candles[c].fixedWp = true;
+                        _candles[c].type = _staticMapTargets[s].type;
+                    }
+                    break;
+                }
+            }
+        }
     }
 
     // Náhled surových bodů pro mini-radar vlevo dole v sim_viz.py (souřadnice robota)
@@ -286,6 +337,12 @@ private:
 
     TargetDetail _live[MAX_CANDLES];
     int _liveCount = 0;
+    TargetDetail _staticMapTargets[MAX_CANDLES];
+    int _staticCount = 0;
+    uint32_t _staticMapUpdates = 0;
+    bool _anchorsLocked = false;
+    int _anchorPairs = 0;
+    float _locConf = 0.0f;
     float _lidarFps = 0.0f;
     uint32_t _lidarScans = 0;
 
@@ -466,15 +523,15 @@ private:
     }
 
     // Najde nejlepší startovní hranu (kratší 2.4 m vs delší 3.5 m), pozici a úhel,
-    // aby se do hřiště vešly VŠECHNY svíčky, stěny i waypointy z LiDARu.
-    bool autoFitStartFromLive(float& outMinMargin, bool& outLongWall) {
-        if (_liveCount == 0) return false;
+    // aby se do hřiště vešly VŠECHNY svíčky, stěny i waypointy ze statické mapy.
+    bool autoFitStartFromTargets(const TargetDetail* src, int srcCount, float& outMinMargin, bool& outLongWall) {
+        if (srcCount == 0) return false;
 
         // Shromáždíme všechny body soustavy v souřadnicích robota
         float px[32], py[32];
         int pc = 0;
-        for (int i = 0; i < _liveCount; i++) {
-            const TargetDetail& t = _live[i];
+        for (int i = 0; i < srcCount; i++) {
+            const TargetDetail& t = src[i];
             if (pc < 32) { px[pc] = t.candle_x;   py[pc] = t.candle_y;   pc++; }
             if (pc < 32) { px[pc] = t.waypoint_x; py[pc] = t.waypoint_y; pc++; }
             for (int w = 0; w < t.wall_count; w++) {
@@ -572,18 +629,26 @@ private:
 
     void snapshot() {
         if (_mode != Mode::LIDAR) { logf("SNAPSHOT funguje jen v režimu LIDAR."); return; }
-        if (_liveCount == 0) { logf("LiDAR zatím nevidí žádné potvrzené svíčky."); return; }
+
+        // SNAPSHOT bere odfiltrované a ustálené cíle z kumulativní statické mapy (GlobalFieldMap)
+        const TargetDetail* src = _staticMapTargets;
+        int srcCount = _staticCount;
+        if (srcCount == 0) {
+            logf("Statická mapa se ještě ustaluje (%lu skenů) – počkej ~1 s a klikni SNAPSHOT znovu.",
+                 (unsigned long)_staticMapUpdates);
+            return;
+        }
 
         // Automaticky určí hranu (2.4 m vs 3.5 m), pozici a natočení tak, aby se vše vešlo do hřiště
         float minMargin = 0.0f;
         bool longWall = false;
-        autoFitStartFromLive(minMargin, longWall);
+        autoFitStartFromTargets(src, srcCount, minMargin, longWall);
 
         _wallsFromLidar = true;
         _candleCount = 0;
         _wallCount = 0;
-        for (int i = 0; i < _liveCount; i++) {
-            const TargetDetail& t = _live[i];
+        for (int i = 0; i < srcCount; i++) {
+            const TargetDetail& t = src[i];
             float cx, cy, wx, wy;
             robotToWorld(_start, t.candle_x, t.candle_y, cx, cy);
             robotToWorld(_start, t.waypoint_x, t.waypoint_y, wx, wy);
@@ -601,7 +666,10 @@ private:
         logf("AUTO-FIT: %s stěna, start (%.0f, %.0f) mm, úhel %.0f° (rezerva %.0f mm).",
              longWall ? "delší (3.5 m)" : "kratší (2.4 m)",
              _start.x, _start.y, _start.h, minMargin);
-        logf("SNAPSHOT: převzato %d svíček a %d stěn z LiDARu.", _candleCount, _wallCount);
+        logf("SNAPSHOT ze statické mapy: %d svíček, %d stěn | kotvy %s (%d párů, skenů %lu).",
+             _candleCount, _wallCount,
+             _anchorsLocked ? "ZAMČENY" : "čekají",
+             _anchorPairs, (unsigned long)_staticMapUpdates);
     }
 
     // ---------- Startovní pozice ----------

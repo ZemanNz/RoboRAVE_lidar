@@ -3,6 +3,7 @@
 #include "d200_driver.h"
 #include "filter_pipeline.h"
 #include "detector.h"
+#include "field_localizer.h"
 #include "comm_protocol.h"
 #include "mission_sim.h"
 #include "candle_approach.h"
@@ -43,8 +44,11 @@ static LidarPoint       scanPoints[MAX_LIDAR_POINTS];
 static BoundingBox      detectedBoxes[MAX_DETECTED_BOXES];
 static BoundingBox      staticBoxes[MAX_DETECTED_BOXES];
 static TargetDetail     staticTargets[MAX_DETECTED_BOXES];
+static TargetDetail     confirmedMapTargets[MAX_DETECTED_BOXES];
 static int              staticRoute[MAX_DETECTED_BOXES];
 static StaticMapTracker staticMap;
+static RobotLocalizer   fieldLoc;
+static GlobalFieldMap   fieldMap;
 
 static bool simMode = false;     // false = lidar_viz.py, true = sim_viz.py
 static bool autoFov = true;      // na startu 180°, po vyjetí do pole automaticky 360°
@@ -261,6 +265,42 @@ static void provedAkciNaRobotovi(const Sim::Action& a) {
         snprintf(msg, sizeof(msg), "POZOR: REAL akce přerušena nebo timeout (id=%u).", id);
     }
     sim.addLog(msg);
+
+    // Po přejezdu v měřítku 1:1 načti 2 čerstvé klidové skeny a srovnej pozici podle kotev
+    if (ok && a.cmd == CMD_JED_MM && sim.getScale() >= 0.95f && fieldLoc.isLocked()) {
+        int fresh = 0;
+        uint32_t t0 = millis();
+        if (lidar.hasNewScan()) lidar.getCompletedScan(scanPoints, MAX_LIDAR_POINTS);
+        while (fresh < 2 && millis() - t0 < 800) {
+            lidar.update(config);
+            aktualizujStavRbcx();
+            if (lidar.hasNewScan()) {
+                int raw = lidar.getCompletedScan(scanPoints, MAX_LIDAR_POINTS);
+                int valid = 0, bCnt = 0, sCnt = 0, tCnt = 0, rCnt = 0;
+                FilterPipeline::apply(scanPoints, raw, config, valid);
+                BoxDetector::process(scanPoints, raw, detectedBoxes, bCnt);
+                staticMap.update(scanPoints, raw, detectedBoxes, bCnt);
+                staticMap.getStaticBoxes(staticBoxes, sCnt, 3);
+                staticMap.getStaticTargets(staticTargets, tCnt, staticRoute, rCnt, 3);
+                const BoundingBox* lb = (sCnt >= 2) ? staticBoxes : detectedBoxes;
+                int lbc = (sCnt >= 2) ? sCnt : bCnt;
+                if (lbc >= 2) fieldLoc.estimatePose(lb, lbc);
+                if (fieldLoc.confidence() > 0.3f) {
+                    fieldMap.ingestTargets(staticTargets, tCnt,
+                                           fieldLoc.robotX(), fieldLoc.robotY(), fieldLoc.robotDeg());
+                }
+                fresh++;
+            }
+            delay(2);
+        }
+        int cCnt = fieldMap.getConfirmed(confirmedMapTargets, MAX_DETECTED_BOXES, 5);
+        sim.setStaticMapTargets(confirmedMapTargets, cCnt, fieldMap.totalUpdates(),
+                                fieldLoc.isLocked(), fieldLoc.anchorPairs(), fieldLoc.confidence());
+        if (fieldLoc.confidence() >= 0.65f && fieldLoc.lastK() >= 3 && fieldLoc.lastErrorMm() < 75.0f) {
+            sim.syncFromAnchors(fieldLoc.robotX(), fieldLoc.robotY(), fieldLoc.robotDeg(),
+                                fieldLoc.lastK(), fieldLoc.lastErrorMm());
+        }
+    }
 }
 
 // ---- Příjem příkazů z PC (pro lidar_viz.py i sim_viz.py) ----
@@ -286,11 +326,17 @@ static void zpracujRadekPc(char* line) {
             sim.handleLine(line);
         } else {
             bool isReset = (strcmp(line, "SIM RESET") == 0 || strncmp(line, "SIM PLACE", 9) == 0);
-            if (sim.handleLine(line)) staticMap.reset();
+            if (sim.handleLine(line)) {
+                staticMap.reset();
+                fieldLoc.unlock();
+                fieldMap.reset();
+            }
             if (isReset) {
                 autoFov = true;
                 config.fov_limited = true; // zpět na předních 180° na startu
                 staticMap.reset();
+                fieldLoc.unlock();
+                fieldMap.reset();
             }
         }
         Sim::Action a;
@@ -312,6 +358,8 @@ static void zpracujRadekPc(char* line) {
     bool changed = comm.handleCommandLine(line, config, &resetMapRequested);
     if (changed || resetMapRequested) {
         staticMap.reset();
+        fieldLoc.unlock();
+        fieldMap.reset();
     }
 }
 
@@ -355,8 +403,36 @@ void loop() {
         staticMap.getStaticBoxes(staticBoxes, staticCount, 3);
         staticMap.getStaticTargets(staticTargets, targetCount, staticRoute, routeCount, 3);
 
-        // Aktualizuj data pro sim_viz.py (živé cíle + náhled pro mini-radar vlevo dole)
+        // Lokalizace podle kotev (RobotLocalizer) + kumulativní statická mapa (GlobalFieldMap) přímo na ESP32
+        const BoundingBox* locBoxes = (staticCount >= 2) ? staticBoxes : detectedBoxes;
+        int locBoxCount = (staticCount >= 2) ? staticCount : boxCount;
+
+        // Automatické zamknutí referenčních kotev ze startu po ustálení (min. 8 skenů a >= 2 boxy)
+        if (!fieldLoc.isLocked() && !sim.isInField() && staticCount >= 2 && staticMap.getTotalScans() >= 8) {
+            if (fieldLoc.lockMap(staticBoxes, staticCount)) {
+                char msg[96];
+                snprintf(msg, sizeof(msg), "KOTVY ZAMČENY ze startu: %d boxů (%d kotevních párů).",
+                         fieldLoc.refCount(), fieldLoc.anchorPairs());
+                sim.addLog(msg);
+            }
+        }
+        if (fieldLoc.isLocked() && locBoxCount >= 2) {
+            fieldLoc.estimatePose(locBoxes, locBoxCount);
+        }
+
+        // Krmení kumulativní statické mapy hřiště ("zblízka víme líp")
+        float locX = fieldLoc.isLocked() ? fieldLoc.robotX() : 0.0f;
+        float locY = fieldLoc.isLocked() ? fieldLoc.robotY() : 0.0f;
+        float locDeg = fieldLoc.isLocked() ? fieldLoc.robotDeg() : 0.0f;
+        if (!fieldLoc.isLocked() || fieldLoc.confidence() > 0.3f) {
+            fieldMap.ingestTargets(staticTargets, targetCount, locX, locY, locDeg);
+        }
+        int confirmedCount = fieldMap.getConfirmed(confirmedMapTargets, MAX_DETECTED_BOXES, 5);
+
+        // Aktualizuj data pro sim_viz.py (mini-radar + odfiltrovaná statická mapa pro SNAPSHOT)
         sim.setLiveTargets(staticTargets, targetCount, lidar.getScanFps(), staticMap.getTotalScans());
+        sim.setStaticMapTargets(confirmedMapTargets, confirmedCount, fieldMap.totalUpdates(),
+                                fieldLoc.isLocked(), fieldLoc.anchorPairs(), fieldLoc.confidence());
         sim.setRawPreview(scanPoints, rawCount, config.max_range_mm, config.fov_limited, config.angle_offset_deg);
 
         // Pokud je aktivní lidar_viz.py, pošli kompletní JSON rámec
