@@ -152,7 +152,7 @@ static void zpracujVyrazenouSvicku() {
         fieldMap.banAndRemove(bx, by, 380.0f);
         fieldLoc.removeAnchorNear(bx, by, 380.0f);
         staticMap.reset();
-        int cCnt = fieldMap.getConfirmed(confirmedMapTargets, MAX_DETECTED_BOXES, 5);
+        int cCnt = fieldMap.getConfirmed(confirmedMapTargets, MAX_DETECTED_BOXES, 3);
         aktualizujStatickouMapuVSim(cCnt);
     }
 }
@@ -407,7 +407,7 @@ static void obnovMapuPoZastaveni() {
             float banLx[8], banLy[8];
             int banCnt = pripravLokalniBany(banLx, banLy);
             FilterPipeline::apply(scanPoints, lastRaw, config, valid);
-            BoxDetector::process(scanPoints, lastRaw, detectedBoxes, bCnt, 250.0f, 3, 3.2f, banLx, banLy, banCnt);
+            BoxDetector::process(scanPoints, lastRaw, detectedBoxes, bCnt, 190.0f, 3, 3.2f, banLx, banLy, banCnt);
             staticMap.update(scanPoints, lastRaw, detectedBoxes, bCnt);
             staticMap.getStaticBoxes(staticBoxes, sCnt, 3);
             staticMap.getStaticTargets(staticTargets, tCnt, staticRoute, rCnt, 4, config.fov_limited);
@@ -439,7 +439,7 @@ static void obnovMapuPoZastaveni() {
         sim.setRawPreview(scanPoints, lastRaw, config.max_range_mm, config.fov_limited, config.angle_offset_deg);
     }
 
-    int cCnt = fieldMap.getConfirmed(confirmedMapTargets, MAX_DETECTED_BOXES, 5);
+    int cCnt = fieldMap.getConfirmed(confirmedMapTargets, MAX_DETECTED_BOXES, 3);
     for (int i = 0; i < cCnt; i++) {
         if (confirmedMapTargets[i].hits >= 8) {
             fieldLoc.tryAddConfirmedBoxAnchor(confirmedMapTargets[i].box);
@@ -697,7 +697,7 @@ static void zpracujRadekPc(char* line) {
                     posliDoRbcx(CMD_NULUJ_UHEL, 0.0f);
                     gyroZeroed = true;
                 }
-                int cCnt = fieldMap.getConfirmed(confirmedMapTargets, MAX_DETECTED_BOXES, 5);
+                int cCnt = fieldMap.getConfirmed(confirmedMapTargets, MAX_DETECTED_BOXES, 3);
                 aktualizujStatickouMapuVSim(cCnt);
             }
             if (sim.handleLine(line)) {
@@ -815,7 +815,7 @@ void loop() {
         float banLx[8], banLy[8];
         int banCnt = pripravLokalniBany(banLx, banLy);
         FilterPipeline::apply(scanPoints, rawCount, config, validCount);
-        BoxDetector::process(scanPoints, rawCount, detectedBoxes, boxCount, 250.0f, 3, 3.2f, banLx, banLy, banCnt);
+        BoxDetector::process(scanPoints, rawCount, detectedBoxes, boxCount, 190.0f, 3, 3.2f, banLx, banLy, banCnt);
         staticMap.update(scanPoints, rawCount, detectedBoxes, boxCount);
         staticMap.getStaticBoxes(staticBoxes, staticCount, 3);
         staticMap.getStaticTargets(staticTargets, targetCount, staticRoute, routeCount, 3, config.fov_limited);
@@ -861,7 +861,7 @@ void loop() {
             }
         }
 
-        int confirmedCount = fieldMap.getConfirmed(confirmedMapTargets, MAX_DETECTED_BOXES, 5);
+        int confirmedCount = fieldMap.getConfirmed(confirmedMapTargets, MAX_DETECTED_BOXES, 3);
         for (int i = 0; i < confirmedCount; i++) {
             if (confirmedMapTargets[i].hits >= 8) {
                 fieldLoc.tryAddConfirmedBoxAnchor(confirmedMapTargets[i].box);

@@ -1130,7 +1130,7 @@ class BoxDetector {
 public:
     static void process(const LidarPoint* points, int count,
                         BoundingBox* outBoxes, int& boxCount,
-                        float mergeDistMm = 250.0f,
+                        float mergeDistMm = 190.0f,
                         int minPts = 3,
                         float maxAspect = 3.2f,
                         const float* banLocalX = nullptr,
@@ -1296,8 +1296,8 @@ public:
         target.box = box;
         target.is_visible = true;
 
-        // Rezerva boxu výhradně pro hledání detailů uvnitř tohoto boxu (margin 25 mm)
-        float search_margin = 25.0f;
+        // Rezerva boxu pro hledání detailů uvnitř tohoto boxu (45 mm zajistí, že neusekne okraj 2. stěny L-rohu)
+        float search_margin = 45.0f;
         float bMinX = box.min_x - search_margin;
         float bMaxX = box.max_x + search_margin;
         float bMinY = box.min_y - search_margin;
@@ -1857,12 +1857,14 @@ public:
                 const float alpha = 0.20f;
                 tb.box.cx = (1.0f - alpha) * tb.box.cx + alpha * lb.cx;
                 tb.box.cy = (1.0f - alpha) * tb.box.cy + alpha * lb.cy;
-                tb.box.width = (1.0f - alpha) * tb.box.width + alpha * lb.width;
-                tb.box.height = (1.0f - alpha) * tb.box.height + alpha * lb.height;
-                tb.box.min_x = tb.box.cx - tb.box.width * 0.5f;
-                tb.box.max_x = tb.box.cx + tb.box.width * 0.5f;
-                tb.box.min_y = tb.box.cy - tb.box.height * 0.5f;
-                tb.box.max_y = tb.box.cy + tb.box.height * 0.5f;
+                // Vyhlazuj přímo skutečné hranice min/max (NIKDY cx +- width/2, jinak hustá 1. stěna
+                // přetáhne střed k sobě a uřízne 2. stěnu L-rohu mimo box!)
+                tb.box.min_x = (1.0f - alpha) * tb.box.min_x + alpha * lb.min_x;
+                tb.box.max_x = (1.0f - alpha) * tb.box.max_x + alpha * lb.max_x;
+                tb.box.min_y = (1.0f - alpha) * tb.box.min_y + alpha * lb.min_y;
+                tb.box.max_y = (1.0f - alpha) * tb.box.max_y + alpha * lb.max_y;
+                tb.box.width = tb.box.max_x - tb.box.min_x;
+                tb.box.height = tb.box.max_y - tb.box.min_y;
                 tb.box.span_mm = sqrtf(tb.box.width * tb.box.width + tb.box.height * tb.box.height);
                 tb.box.dist_mm = sqrtf(tb.box.cx * tb.box.cx + tb.box.cy * tb.box.cy);
                 tb.box.point_count = (tb.box.point_count + lb.point_count) / 2;
@@ -2129,6 +2131,16 @@ public:
                 int emptyIdx = -1;
                 for (int j = 0; j < MAX_TRACKED_BOXES; j++) {
                     if (!_trackedTargets[j].active) { emptyIdx = j; break; }
+                }
+                // Pokud je všech 8 slotů plných, uvolni ten nejdéle neviděný (aby se nová svíčka vždy vešla)
+                if (emptyIdx < 0) {
+                    int maxMissed = 0;
+                    for (int j = 0; j < MAX_TRACKED_BOXES; j++) {
+                        if (!matchedTracked[j] && _trackedTargets[j].missed > maxMissed) {
+                            maxMissed = _trackedTargets[j].missed;
+                            emptyIdx = j;
+                        }
+                    }
                 }
                 if (emptyIdx >= 0) {
                     TrackedTarget& tt = _trackedTargets[emptyIdx];
