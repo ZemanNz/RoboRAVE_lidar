@@ -138,6 +138,23 @@ public:
         return true;
     }
 
+    // Odstraní kotvu, pokud byla daná pozice po 5 zaseknutích vyřazena jako falešná svíčka
+    void removeAnchorNear(float wx, float wy, float radiusMm = 380.0f) {
+        if (!_locked) return;
+        int writeIdx = 0;
+        for (int i = 0; i < _refCount; i++) {
+            if (hypotf(_refs[i].cx - wx, _refs[i].cy - wy) > radiusMm) {
+                if (writeIdx != i) {
+                    _refs[writeIdx] = _refs[i];
+                    _refSizes[writeIdx] = _refSizes[i];
+                }
+                writeIdx++;
+            }
+        }
+        _refCount = writeIdx;
+        if (_refCount < 2) _locked = false;
+    }
+
     bool estimatePose(const BoundingBox* curBoxes, int n,
                       bool hasGyroPrior = false, float gyroRelDeg = 0.0f) {
         if (!_locked || _refCount < 2 || n < 2) return false;
@@ -453,12 +470,42 @@ public:
 
     void reset() {
         _count = 0;
+        _banCount = 0;
         _totalUpdates = 0;
         for (int i = 0; i < MAX_TARGETS; i++) {
             memset(&_items[i], 0, sizeof(_items[i]));
             _items[i].bestViewDistMm = 99999.0f;
         }
     }
+
+    // Trvale vyřadí falešnou / nedostupnou svíčku z GlobalFieldMap a uvolní slot pro hledání nové!
+    void banAndRemove(float wx, float wy, float radiusMm = 380.0f) {
+        if (_banCount < MAX_BANNED) {
+            _banX[_banCount] = wx;
+            _banY[_banCount] = wy;
+            _banCount++;
+        }
+        int writeIdx = 0;
+        for (int i = 0; i < _count; i++) {
+            if (hypotf(_items[i].target.candle_x - wx, _items[i].target.candle_y - wy) > radiusMm) {
+                if (writeIdx != i) _items[writeIdx] = _items[i];
+                _items[writeIdx].target.id = writeIdx + 1;
+                writeIdx++;
+            }
+        }
+        _count = writeIdx;
+    }
+
+    bool isBanned(float wx, float wy, float radiusMm = 360.0f) const {
+        for (int i = 0; i < _banCount; i++) {
+            if (hypotf(wx - _banX[i], wy - _banY[i]) < radiusMm) return true;
+        }
+        return false;
+    }
+
+    int   banCount() const     { return _banCount; }
+    float banX(int i) const    { return (i >= 0 && i < _banCount) ? _banX[i] : 0.0f; }
+    float banY(int i) const    { return (i >= 0 && i < _banCount) ? _banY[i] : 0.0f; }
 
     // Přijme aktuální lokální cíle ze StaticMapTracker a zanese je do světové mapy
     void ingestTargets(const TargetDetail* localTargets, int n,
@@ -481,8 +528,9 @@ public:
             toWorld(loc.candle_x, loc.candle_y, cx, cy);
             toWorld(loc.waypoint_x, loc.waypoint_y, wpx, wpy);
 
-            // Hrubý filtr mimo hřiště (v souřadnicích startu)
+            // Hrubý filtr mimo hřiště + filtr vyřazených (zabanovaných) svíček
             if (cy < 20.0f || cy > 3800.0f || fabsf(cx) > 2600.0f) continue;
+            if (isBanned(cx, cy, 360.0f)) continue;
 
             float dCurr = hypotf(cx - rx, cy - ry);
 
@@ -510,10 +558,8 @@ public:
                     if (dCurr < it.bestViewDistMm) it.bestViewDistMm = dCurr;
 
                     const float alpha = 0.18f;  // Hladké EMA průměrování jako v lidar_viz.py (žádné skokové překreslení šumem)
-                    it.target.candle_x   = (1.0f - alpha) * it.target.candle_x + alpha * cx;
-                    it.target.candle_y   = (1.0f - alpha) * it.target.candle_y + alpha * cy;
-                    it.target.waypoint_x = (1.0f - alpha) * it.target.waypoint_x + alpha * wpx;
-                    it.target.waypoint_y = (1.0f - alpha) * it.target.waypoint_y + alpha * wpy;
+                    it.target.candle_x = (1.0f - alpha) * it.target.candle_x + alpha * cx;
+                    it.target.candle_y = (1.0f - alpha) * it.target.candle_y + alpha * cy;
 
                     // Ulož také světový střed BoundingBoxu (pro případné přidání 4. kotvy)
                     float bcx, bcy;
@@ -526,10 +572,24 @@ public:
 
                     float adx = loc.approach_dx * c + loc.approach_dy * s;
                     float ady = -loc.approach_dx * s + loc.approach_dy * c;
-                    it.target.approach_dx = (1.0f - alpha) * it.target.approach_dx + alpha * adx;
-                    it.target.approach_dy = (1.0f - alpha) * it.target.approach_dy + alpha * ady;
+                    if (it.target.approach_dx * adx + it.target.approach_dy * ady < -0.3f) {
+                        it.target.approach_dx = adx;
+                        it.target.approach_dy = ady;
+                    } else {
+                        it.target.approach_dx = (1.0f - alpha) * it.target.approach_dx + alpha * adx;
+                        it.target.approach_dy = (1.0f - alpha) * it.target.approach_dy + alpha * ady;
+                    }
                     float al = hypotf(it.target.approach_dx, it.target.approach_dy);
-                    if (al > 0.01f) { it.target.approach_dx /= al; it.target.approach_dy /= al; }
+                    if (al > 0.05f) {
+                        it.target.approach_dx /= al;
+                        it.target.approach_dy /= al;
+                    } else {
+                        it.target.approach_dx = adx;
+                        it.target.approach_dy = ady;
+                    }
+                    // Waypoint VŽDY přesně na kružnici 380 mm od svíčky (nikdy se tětivově nevtáhne pod 240 mm!)
+                    it.target.waypoint_x = it.target.candle_x - it.target.approach_dx * 380.0f;
+                    it.target.waypoint_y = it.target.candle_y - it.target.approach_dy * 380.0f;
 
                     // Hierarchie tvarů: potvrzený ROH (2 stěny) ani potvrzená STĚNA se po ustálení neshazují na SOLO
                     if (loc.type == TARGET_CORNER) {
@@ -623,6 +683,7 @@ public:
     uint32_t totalUpdates() const { return _totalUpdates; }
 
 private:
+    static const int MAX_BANNED = 8;
     struct Item {
         TargetDetail target;
         int          hits;
@@ -632,5 +693,8 @@ private:
     };
     Item     _items[MAX_TARGETS];
     int      _count = 0;
+    float    _banX[MAX_BANNED] = {0};
+    float    _banY[MAX_BANNED] = {0};
+    int      _banCount = 0;
     uint32_t _totalUpdates = 0;
 };

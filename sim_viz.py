@@ -890,8 +890,8 @@ class SimViz:
                 if st is not None:
                     if log_seq != self.last_udp_log_seq and last_log:
                         self.last_udp_log_seq = log_seq
-                        col = RED if (last_log.startswith("POZOR") or last_log.startswith("BACHA")) else (
-                              YELLOW if "PŘEPLÁNOVÁNÍ" in last_log else (
+                        col = RED if (last_log.startswith("POZOR") or last_log.startswith("BACHA") or last_log.startswith("VYŘAZENA")) else (
+                              YELLOW if ("PŘEPLÁNOVÁNÍ" in last_log or last_log.startswith("ZASEKNUTÍ")) else (
                               GREEN if ("KOTVY" in last_log or "NOVÁ SVÍČKA" in last_log or "MAPA AKTUALIZ" in last_log) else TEXT))
                         self.add_log(last_log, col)
                     self.on_state(st)
@@ -926,8 +926,8 @@ class SimViz:
                         msg = json.loads(line)
                         if "log" in msg:
                             txt = msg["log"]
-                            col = RED if (txt.startswith("POZOR") or txt.startswith("BACHA")) else (
-                                  YELLOW if "PŘEPLÁNOVÁNÍ" in txt else TEXT)
+                            col = RED if (txt.startswith("POZOR") or txt.startswith("BACHA") or txt.startswith("VYŘAZENA")) else (
+                                  YELLOW if ("PŘEPLÁNOVÁNÍ" in txt or txt.startswith("ZASEKNUTÍ")) else TEXT)
                             self.add_log(txt, col)
                     except json.JSONDecodeError:
                         pass

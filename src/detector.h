@@ -1132,7 +1132,11 @@ public:
                         BoundingBox* outBoxes, int& boxCount,
                         float mergeDistMm = 250.0f,
                         int minPts = 3,
-                        float maxAspect = 3.2f)
+                        float maxAspect = 3.2f,
+                        const float* banLocalX = nullptr,
+                        const float* banLocalY = nullptr,
+                        int banCount = 0,
+                        float banRadiusMm = 360.0f)
     {
         boxCount = 0;
         if (count < minPts) return;
@@ -1234,11 +1238,23 @@ public:
             if (k > 7 && aspect > maxAspect) continue;
 
             if (candCount < 16) {
+                float cx = sumX / (float)k;
+                float cy = sumY / (float)k;
+                // Ignoruj shluky v místech, která byla po 5 zaseknutích vyřazena jako falešná/nedostupná svíčka
+                bool isBanned = false;
+                for (int bi = 0; bi < banCount; bi++) {
+                    if (hypotf(cx - banLocalX[bi], cy - banLocalY[bi]) < banRadiusMm) {
+                        isBanned = true;
+                        break;
+                    }
+                }
+                if (isBanned) continue;
+
                 BoundingBox b;
                 b.min_x = minX; b.max_x = maxX;
                 b.min_y = minY; b.max_y = maxY;
-                b.cx = sumX / (float)k;
-                b.cy = sumY / (float)k;
+                b.cx = cx;
+                b.cy = cy;
                 b.width = w;
                 b.height = h;
                 b.span_mm = span;
@@ -1287,10 +1303,11 @@ public:
         float bMinY = box.min_y - search_margin;
         float bMaxY = box.max_y + search_margin;
 
-        int boxIndices[120];
+        // Zblízka (30-45 cm) má L-roh až ~190 bodů v jednom skenu -> 260 bodů zajistí, že se 2. stěna neořízne!
+        int boxIndices[260];
         int boxPtCount = 0;
         float sumX = 0.0f, sumY = 0.0f;
-        for (int i = 0; i < count && boxPtCount < 120; i++) {
+        for (int i = 0; i < count && boxPtCount < 260; i++) {
             if (!points[i].valid) continue;
             float px = points[i].x;
             float py = points[i].y;
@@ -1321,12 +1338,12 @@ public:
         }
 
         // 1. Detekce první stěny (Wall 1) pomocí RANSAC přes celý box
-        int bestW1Inliers[120];
+        int bestW1Inliers[260];
         int bestW1Count = 0;
         int p1_idx = -1, p2_idx = -1;
         float bestW1Len = 0.0f;
 
-        int step1 = (boxPtCount > 35) ? (boxPtCount / 30) : 1;
+        int step1 = (boxPtCount > 40) ? (boxPtCount / 35) : 1;
         if (step1 < 1) step1 = 1;
 
         for (int i = 0; i < boxPtCount; i += step1) {
@@ -1344,7 +1361,7 @@ public:
                 float ny = (x2 - x1) / d;
 
                 int inlCount = 0;
-                int tempInl[120];
+                int tempInl[260];
                 for (int k = 0; k < boxPtCount; k++) {
                     int pIdx = boxIndices[k];
                     float dist = fabsf((points[pIdx].x - x1) * nx + (points[pIdx].y - y1) * ny);
@@ -1421,7 +1438,7 @@ public:
         }
 
         // 2. Hledání druhé stěny (Wall 2) kolmé na stěnu 1
-        int outlierIndices[120];
+        int outlierIndices[260];
         int outCount = 0;
         for (int i = 0; i < boxPtCount; i++) {
             int idx = boxIndices[i];
@@ -1432,12 +1449,12 @@ public:
             if (!isInl) outlierIndices[outCount++] = idx;
         }
 
-        int bestW2Inliers[120];
+        int bestW2Inliers[260];
         int bestW2Count = 0;
         int q1_idx = -1, q2_idx = -1;
 
         if (outCount >= 4) {
-            int step2 = (outCount > 30) ? (outCount / 25) : 1;
+            int step2 = (outCount > 35) ? (outCount / 30) : 1;
             if (step2 < 1) step2 = 1;
 
             for (int i = 0; i < outCount; i += step2) {
@@ -1459,7 +1476,7 @@ public:
                     float qnx = -quy;
                     float qny = qux;
                     int inl2 = 0;
-                    int tempInl2[120];
+                    int tempInl2[260];
                     for (int k = 0; k < outCount; k++) {
                         int pIdx = outlierIndices[k];
                         float dist = fabsf((points[pIdx].x - qx1) * qnx + (points[pIdx].y - qy1) * qny);
@@ -1490,7 +1507,7 @@ public:
 
         // Vyhodnotíme geometrii stěn pro zónu vyloučení
         float wallExclusionDist = 26.0f; // 26 mm ochranný koridor (spolehlivě odfiltruje stěnu, ale nepohltí svíčku)
-        int nonWallPts[120];
+        int nonWallPts[260];
         int nonWallCount = 0;
 
         // VĚTEV A: ROH (2 STĚNY)
@@ -1977,15 +1994,25 @@ public:
                     tt.target.box = stabBox;
                     tt.target.candle_x = (1.0f - alpha) * tt.target.candle_x + alpha * liveT.candle_x;
                     tt.target.candle_y = (1.0f - alpha) * tt.target.candle_y + alpha * liveT.candle_y;
-                    tt.target.waypoint_x = (1.0f - alpha) * tt.target.waypoint_x + alpha * liveT.waypoint_x;
-                    tt.target.waypoint_y = (1.0f - alpha) * tt.target.waypoint_y + alpha * liveT.waypoint_y;
-                    tt.target.approach_dx = (1.0f - alpha) * tt.target.approach_dx + alpha * liveT.approach_dx;
-                    tt.target.approach_dy = (1.0f - alpha) * tt.target.approach_dy + alpha * liveT.approach_dy;
+                    // Průměruj jednotkový směr nájezdu (NIKDY tětivově waypoint, aby se nevtáhl dovnitř kruhu < 240 mm!)
+                    if (tt.target.approach_dx * liveT.approach_dx + tt.target.approach_dy * liveT.approach_dy < -0.3f) {
+                        // Při otočení směru stěny na opačnou stranu přepni směr čistě bez průchodu středem svíčky
+                        tt.target.approach_dx = liveT.approach_dx;
+                        tt.target.approach_dy = liveT.approach_dy;
+                    } else {
+                        tt.target.approach_dx = (1.0f - alpha) * tt.target.approach_dx + alpha * liveT.approach_dx;
+                        tt.target.approach_dy = (1.0f - alpha) * tt.target.approach_dy + alpha * liveT.approach_dy;
+                    }
                     float aLen = hypotf(tt.target.approach_dx, tt.target.approach_dy);
-                    if (aLen > 0.01f) {
+                    if (aLen > 0.05f) {
                         tt.target.approach_dx /= aLen;
                         tt.target.approach_dy /= aLen;
+                    } else {
+                        tt.target.approach_dx = liveT.approach_dx;
+                        tt.target.approach_dy = liveT.approach_dy;
                     }
+                    tt.target.waypoint_x = tt.target.candle_x - tt.target.approach_dx * 380.0f;
+                    tt.target.waypoint_y = tt.target.candle_y - tt.target.approach_dy * 380.0f;
                     tt.target.travel_dist_mm = hypotf(tt.target.waypoint_x, tt.target.waypoint_y);
                     tt.target.is_visible = true;
                     tt.target.hits = tt.hits;

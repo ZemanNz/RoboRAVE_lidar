@@ -44,6 +44,8 @@ constexpr float APPROACH_SPEED_PCT = 40.0f;   // svižný finální dojezd s LiD
 constexpr uint32_t EXTINGUISH_MS  = 2500;
 constexpr int   MAX_CANDLES       = 4;
 constexpr int   MAX_WALLS         = 8;
+constexpr int   MAX_BANNED_OBS    = 8;
+constexpr int   MAX_STUCK_TRIES   = 5;        // po 5 zaseknutích u jedné svíčky ji vyřaď a hledej jinou!
 
 enum class Mode : uint8_t { MANUAL = 0, LIDAR = 1 };
 
@@ -70,6 +72,8 @@ struct WorldCandle {
     int   type;          // TargetType (SOLO / WALL / CORNER)
     bool  fixedWp;       // true = waypoint pevně dán stěnami
     bool  extinguished;
+    int   failCount;     // kolikrát se robot zasekl / zastavil před překážkou u této svíčky
+    int   lastFailStep;  // ochrana proti dvojímu započtení v jednom kroku
 };
 
 struct WorldWall {
@@ -222,13 +226,84 @@ public:
         _dirty = true;
     }
 
-    void triggerReplan(const char* reason) {
-        logf("%s", reason);
+    // Převod ze souřadnic hřiště zpět do souřadnic startu (pro trvalé zabanování vyřazené svíčky v GlobalFieldMap)
+    void worldToStartRel(float wx, float wy, float& outSx, float& outSy) const {
+        float h = _start.h * (float)M_PI / 180.0f;
+        float c = cosf(h), s = sinf(h);
+        float dx = wx - _start.x;
+        float dy = wy - _start.y;
+        outSx = dx * c - dy * s;
+        outSy = dx * s + dy * c;
+    }
+
+    bool popPendingBanStartRel(float& outSx, float& outSy) {
+        if (!_hasPendingBan) return false;
+        _hasPendingBan = false;
+        outSx = _pendingBanSx;
+        outSy = _pendingBanSy;
+        return true;
+    }
+
+    void clearBannedObstacles() {
+        _bannedObsCount = 0;
+        _hasPendingBan = false;
+    }
+
+    // Započítá zaseknutí u aktuální cílové svíčky; při 5. zaseknutí svíčku vyřadí, pojede k jiné a bude hledat novou!
+    void recordTargetStuck(const char* reason) {
+        if (_target >= 0 && _target < _candleCount) {
+            WorldCandle& c = _candles[_target];
+            if (c.lastFailStep != _stepNo) {
+                c.failCount++;
+                c.lastFailStep = _stepNo;
+            }
+            if (c.failCount >= MAX_STUCK_TRIES) {
+                int badId = c.id;
+                float badX = c.x, badY = c.y;
+
+                // 1. Zapamatuj fyzickou překážku, aby přes ni neplánoval přímou čáru k jiným svíčkám
+                if (_bannedObsCount < MAX_BANNED_OBS) {
+                    _bannedObsX[_bannedObsCount] = badX;
+                    _bannedObsY[_bannedObsCount] = badY;
+                    _bannedObsCount++;
+                }
+                // 2. Pošli souřadnice do GlobalFieldMap & BoxDetectoru k trvalému vyřazení a hledání nové svíčky
+                worldToStartRel(badX, badY, _pendingBanSx, _pendingBanSy);
+                _hasPendingBan = true;
+
+                // 3. Smaž stěny patřící k vyřazené svíčce i samotnou svíčku ze seznamu cílů
+                int wWrite = 0;
+                for (int w = 0; w < _wallCount; w++) {
+                    if (_walls[w].candleId != badId) {
+                        if (wWrite != w) _walls[wWrite] = _walls[w];
+                        wWrite++;
+                    }
+                }
+                _wallCount = wWrite;
+                for (int i = _target; i < _candleCount - 1; i++) _candles[i] = _candles[i + 1];
+                _candleCount--;
+
+                logf("VYŘAZENA SVÍČKA #%d (5x zaseknutí u překážky)! Jedu k jiné a hledám novou svíčku!", badId);
+                strcpy(_lastCmd, "VYRAZENA -> JINA");
+                _state = State::READY;
+                _target = -1;
+                _hasVia = false;
+                _dirty = true;
+                return;
+            }
+            logf("ZASEKNUTÍ %d/%d u svíčky #%d: %s", c.failCount, MAX_STUCK_TRIES, c.id, reason);
+        } else {
+            logf("%s", reason);
+        }
         _state = State::READY;
         _target = -1;
         _hasVia = false;
         strcpy(_lastCmd, "REPLAN (překážka)");
         _dirty = true;
+    }
+
+    void triggerReplan(const char* reason) {
+        recordTargetStuck(reason);
     }
 
     // Zkontroluje, zda aktualizovaná mapa neukázala stěnu v aktuální trase ke svíčce -> automatické přeplánování!
@@ -263,11 +338,7 @@ public:
                 }
             }
             if (blockedByWall || wrongSide) {
-                logf("PŘEPLÁNOVÁNÍ: u svíčky #%d zjištěna stěna v cestě – objedu ji z otevřené strany!", tc.id);
-                _state = State::READY;
-                _target = -1;
-                _hasVia = false;
-                _dirty = true;
+                recordTargetStuck("u svíčky zjištěna stěna v cestě – objedu ji z otevřené strany!");
                 return;
             }
         }
@@ -276,7 +347,7 @@ public:
         if (_state == State::TURN_TO_WP || _state == State::DRIVE_TO_WP) {
             float wx, wy;
             waypointFor(_target, wx, wy);
-            if (!segmentClear(_pose.x, _pose.y, wx, wy)) {
+            if (!segmentClear(_pose.x, _pose.y, wx, wy, _target)) {
                 bool hv = false;
                 float vx = 0, vy = 0, dist = 0;
                 if (planPathToWaypoint(_target, wx, wy, hv, vx, vy, dist) && hv) {
@@ -284,14 +355,12 @@ public:
                     _viaX = vx;
                     _viaY = vy;
                     _state = State::TURN_TO_VIA;
-                    logf("PŘEPLÁNOVÁNÍ: v trase zjištěna překážka – přidán objízdný bod VIA (%.0f, %.0f)!", vx, vy);
-                } else {
-                    _state = State::READY;
-                    _target = -1;
-                    _hasVia = false;
-                    logf("PŘEPLÁNOVÁNÍ: přímá trasa blokována novou stěnou – vybírám bezpečnou trasu!");
+                    logf("PŘEPLÁNOVÁNÍ: v trase je překážka – objedu ji přes bod VIA (%.0f, %.0f)!", vx, vy);
+                    _dirty = true;
+                } else if (_candles[_target].lastFailStep != _stepNo) {
+                    // Započítej max. 1x za krok (žádné nekonečné cyklování READY <-> TURN_TO_WP na místě!)
+                    recordTargetStuck("přímá trasa blokována a jednobodová objížďka nenalezena!");
                 }
-                _dirty = true;
                 return;
             }
             // Pokud se objevila nová výrazně bližší svíčka ještě před výjezdem
@@ -355,7 +424,18 @@ public:
 
             if (matchIdx >= 0) {
                 WorldCandle& wc = _candles[matchIdx];
-                if (wc.extinguished) continue;
+                if (wc.extinguished) {
+                    // I u zhasnuté svíčky propíšeme nově odhalenou 2. stěnu (např. 1 stěna -> L-roh po couvnutí),
+                    // aby se zobrazila na velké mapě a robot do té 2. stěny nenarazil při odjezdu k další svíčce!
+                    if ((int)st.type > wc.type && st.wall_count > 0) {
+                        wc.type = st.type;
+                        replaceWallsForCandle(wc.id, st);
+                        logf("MAPA AKTUALIZOVÁNA: zhasnutá svíčka #%d upřesněna na %s (%d stěn).",
+                             wc.id, typeName(wc.type), st.wall_count);
+                        _dirty = true;
+                    }
+                    continue;
+                }
                 bool typeChanged = (wc.type != (int)st.type);
                 float posShift = hypotf(wc.x - cx, wc.y - cy);
                 float wpShift = wc.fixedWp ? hypotf(wc.wpx - wpx, wc.wpy - wpy) : 0.0f;
@@ -363,9 +443,12 @@ public:
                 wc.y = constrain(cy, 50.0f, FIELD_H_MM - 50.0f);
                 wc.type = st.type;
                 if (st.type != TARGET_SOLO) {
-                    wc.wpx = constrain(wpx, 40.0f, FIELD_W_MM - 40.0f);
-                    wc.wpy = constrain(wpy, 40.0f, FIELD_H_MM - 40.0f);
-                    wc.wallDeg = bearingDeg(wc.x, wc.y, wc.wpx, wc.wpy);
+                    // Vynucení plného poloměru 380 mm po otevřeném směru (aby se waypoint nikdy nevtáhl dovnitř kruhu!)
+                    float dirDeg = bearingDeg(cx, cy, wpx, wpy);
+                    float dirRad = dirDeg * (float)M_PI / 180.0f;
+                    wc.wallDeg = dirDeg;
+                    wc.wpx = constrain(wc.x + sinf(dirRad) * WAYPOINT_DIST_MM, 60.0f, FIELD_W_MM - 60.0f);
+                    wc.wpy = constrain(wc.y + cosf(dirRad) * WAYPOINT_DIST_MM, 60.0f, FIELD_H_MM - 60.0f);
                     wc.fixedWp = true;
                 } else {
                     wc.fixedWp = false;
@@ -682,6 +765,13 @@ private:
     bool _hasVia = false;
     float _viaX = 0.0f, _viaY = 0.0f;
 
+    // Fyzické pozice vyřazených svíček (zůstávají jako překážky pro objížďku, ale už nejsou cílem)
+    float _bannedObsX[MAX_BANNED_OBS] = {0};
+    float _bannedObsY[MAX_BANNED_OBS] = {0};
+    int   _bannedObsCount = 0;
+    bool  _hasPendingBan = false;
+    float _pendingBanSx = 0.0f, _pendingBanSy = 0.0f;
+
     uint16_t _cmdId = 0;
     int _stepNo = 0;
     char _lastCmd[48] = "-";
@@ -782,6 +872,8 @@ private:
         c.fixedWp = fixedWp;
         c.wpx = wpx; c.wpy = wpy;
         c.extinguished = false;
+        c.failCount = 0;
+        c.lastFailStep = -1;
         _candleCount++;
     }
 
@@ -980,6 +1072,7 @@ private:
         _wallsFromLidar = true;
         _candleCount = 0;
         _wallCount = 0;
+        clearBannedObstacles();
         for (int i = 0; i < srcCount; i++) {
             const TargetDetail& t = src[i];
             float cx, cy, wx, wy;
@@ -1052,8 +1145,13 @@ private:
         _stepNo = 0;
         _cmdId = 0;
         _needsGyroReset = true;
+        clearBannedObstacles();
         strcpy(_lastCmd, "-");
-        for (int i = 0; i < _candleCount; i++) _candles[i].extinguished = false;
+        for (int i = 0; i < _candleCount; i++) {
+            _candles[i].extinguished = false;
+            _candles[i].failCount = 0;
+            _candles[i].lastFailStep = -1;
+        }
         _dirty = true;
     }
 
@@ -1079,14 +1177,40 @@ private:
         ey = c.y + dy / d * EXTINGUISH_DIST_MM;
     }
 
-    bool segmentClear(float ax, float ay, float bx, float by) const {
+    bool segmentClear(float ax, float ay, float bx, float by, int allowTargetIdx = -1) const {
         for (int j = 0; j < _candleCount; j++) {
-            if (pointSegDist(_candles[j].x, _candles[j].y, ax, ay, bx, by) < CANDLE_CLEAR_MM)
-                return false;
+            // Pro vlastní cílovou svíčku (na jejíž waypoint 38 cm jedeme) hlídáme jen průjezd tělem (165 mm),
+            // pro všechny ostatní svíčky v cestě (např. #4 uprostřed pole) plný bezpečný odstup 240 mm!
+            float reqClear = (j == allowTargetIdx) ? 165.0f : CANDLE_CLEAR_MM;
+            float dSeg = pointSegDist(_candles[j].x, _candles[j].y, ax, ay, bx, by);
+            if (dSeg < reqClear) {
+                // Pokud robot po couvnutí stojí těsně pod 240 mm od právě zhasnuté svíčky a vzdaluje se od ní, neblokuj výjezd
+                float dStart = hypotf(_candles[j].x - ax, _candles[j].y - ay);
+                float dEnd   = hypotf(_candles[j].x - bx, _candles[j].y - by);
+                if (!(dStart < reqClear && dStart >= 150.0f && dEnd > dStart + 80.0f && fabsf(dSeg - dStart) < 3.0f)) {
+                    return false;
+                }
+            }
+        }
+        for (int b = 0; b < _bannedObsCount; b++) {
+            float dSeg = pointSegDist(_bannedObsX[b], _bannedObsY[b], ax, ay, bx, by);
+            if (dSeg < WALL_CLEAR_MM) {
+                float dStart = hypotf(_bannedObsX[b] - ax, _bannedObsY[b] - ay);
+                float dEnd   = hypotf(_bannedObsX[b] - bx, _bannedObsY[b] - by);
+                if (!(dStart < WALL_CLEAR_MM && dEnd > dStart + 60.0f && fabsf(dSeg - dStart) < 3.0f)) {
+                    return false;
+                }
+            }
         }
         for (int w = 0; w < _wallCount; w++) {
-            if (segSegDist(ax, ay, bx, by, _walls[w].x1, _walls[w].y1, _walls[w].x2, _walls[w].y2) < WALL_CLEAR_MM)
-                return false;
+            float dSeg = segSegDist(ax, ay, bx, by, _walls[w].x1, _walls[w].y1, _walls[w].x2, _walls[w].y2);
+            if (dSeg < WALL_CLEAR_MM) {
+                float dStart = pointSegDist(ax, ay, _walls[w].x1, _walls[w].y1, _walls[w].x2, _walls[w].y2);
+                float dEnd   = pointSegDist(bx, by, _walls[w].x1, _walls[w].y1, _walls[w].x2, _walls[w].y2);
+                if (!(dStart < WALL_CLEAR_MM && dStart >= 115.0f && dEnd > dStart + 80.0f && fabsf(dSeg - dStart) < 3.0f)) {
+                    return false;
+                }
+            }
         }
         return true;
     }
@@ -1095,42 +1219,49 @@ private:
     bool planPathToWaypoint(int targetIdx, float wx, float wy, bool& hasVia, float& vx, float& vy, float& totalDist) const {
         hasVia = false;
         float direct = hypotf(wx - _pose.x, wy - _pose.y);
-        if (segmentClear(_pose.x, _pose.y, wx, wy)) {
+        if (segmentClear(_pose.x, _pose.y, wx, wy, targetIdx)) {
             totalDist = direct;
             return true;
         }
 
-        // Kandidáti na objízdný bod: kolem cílové svíčky/stěny i kolmo kolem ostatních svíček
+        // Kandidáti na objízdný bod: kružnice kolem cílové svíčky i kružnice kolem VŠECH překážejících svíček/překážek!
         float bestLen = 1e9f;
         bool found = false;
         auto tryCand = [&](float cx, float cy) {
             if (cx < ROBOT_RADIUS_MM || cx > FIELD_W_MM - ROBOT_RADIUS_MM ||
                 cy < ROBOT_RADIUS_MM || cy > FIELD_H_MM - ROBOT_RADIUS_MM) return;
-            if (!segmentClear(_pose.x, _pose.y, cx, cy)) return;
-            if (!segmentClear(cx, cy, wx, wy)) return;
+            if (!segmentClear(_pose.x, _pose.y, cx, cy, -1)) return;
+            if (!segmentClear(cx, cy, wx, wy, targetIdx)) return;
             float len = hypotf(cx - _pose.x, cy - _pose.y) + hypotf(wx - cx, wy - cy);
             if (len < bestLen) { bestLen = len; vx = cx; vy = cy; found = true; }
         };
 
         const WorldCandle& tc = _candles[targetIdx];
-        const float radii[4] = {450.0f, 600.0f, 750.0f, 900.0f};
+        const float radii[4] = {450.0f, 600.0f, 750.0f, 950.0f};
         for (int r = 0; r < 4; r++) {
             for (int deg = 0; deg < 360; deg += 15) {
                 float a = deg * (float)M_PI / 180.0f;
                 tryCand(tc.x + sinf(a) * radii[r], tc.y + cosf(a) * radii[r]);
             }
         }
-        // Kolmice kolem překážejících svíček a jejich stěn
-        float dx = wx - _pose.x, dy = wy - _pose.y;
-        float dl = hypotf(dx, dy);
-        if (dl > 1.0f) {
-            float nx = -dy / dl, ny = dx / dl;
-            for (int j = 0; j < _candleCount; j++) {
-                if (j == targetIdx) continue;
-                tryCand(_candles[j].x + nx * 420.0f, _candles[j].y + ny * 420.0f);
-                tryCand(_candles[j].x - nx * 420.0f, _candles[j].y - ny * 420.0f);
-                tryCand(_candles[j].x + nx * 620.0f, _candles[j].y + ny * 620.0f);
-                tryCand(_candles[j].x - nx * 620.0f, _candles[j].y - ny * 620.0f);
+        // Plné kružnice kolem všech ostatních svíček (např. objížďka zprava/zleva kolem volné svíčky #4 uprostřed pole!)
+        const float obsRadii[3] = {360.0f, 520.0f, 740.0f};
+        for (int j = 0; j < _candleCount; j++) {
+            if (j == targetIdx) continue;
+            for (int r = 0; r < 3; r++) {
+                for (int deg = 0; deg < 360; deg += 20) {
+                    float a = deg * (float)M_PI / 180.0f;
+                    tryCand(_candles[j].x + sinf(a) * obsRadii[r], _candles[j].y + cosf(a) * obsRadii[r]);
+                }
+            }
+        }
+        // Kružnice kolem případných vyřazených překážek
+        for (int b = 0; b < _bannedObsCount; b++) {
+            for (int r = 0; r < 3; r++) {
+                for (int deg = 0; deg < 360; deg += 30) {
+                    float a = deg * (float)M_PI / 180.0f;
+                    tryCand(_bannedObsX[b] + sinf(a) * obsRadii[r], _bannedObsY[b] + cosf(a) * obsRadii[r]);
+                }
             }
         }
 

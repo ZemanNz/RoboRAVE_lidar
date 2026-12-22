@@ -145,6 +145,45 @@ static void aktualizujStatickouMapuVSim(int confirmedCount) {
                             lx, ly, ld, ax, ay, an);
 }
 
+// Propíše vyřazenou svíčku (po 5 zaseknutích) z MissionSim do GlobalFieldMap i RobotLocalizeru
+static void zpracujVyrazenouSvicku() {
+    float bx = 0.0f, by = 0.0f;
+    if (sim.popPendingBanStartRel(bx, by)) {
+        fieldMap.banAndRemove(bx, by, 380.0f);
+        fieldLoc.removeAnchorNear(bx, by, 380.0f);
+        staticMap.reset();
+        int cCnt = fieldMap.getConfirmed(confirmedMapTargets, MAX_DETECTED_BOXES, 5);
+        aktualizujStatickouMapuVSim(cCnt);
+    }
+}
+
+// Přepočítá zabanované pozice ze souřadnic startu do aktuálních lokálních souřadnic robota pro BoxDetector
+static int pripravLokalniBany(float* outLx, float* outLy) {
+    int n = fieldMap.banCount();
+    if (n <= 0) return 0;
+    float rx = 0.0f, ry = 0.0f, rdeg = 0.0f;
+    if (!sim.isInField()) {
+        rx = fieldLoc.isLocked() ? fieldLoc.robotX() : 0.0f;
+        ry = fieldLoc.isLocked() ? fieldLoc.robotY() : 0.0f;
+        rdeg = fieldLoc.isLocked() ? fieldLoc.robotDeg() : 0.0f;
+    } else if (fieldLoc.isLocked() && fieldLoc.confidence() > 0.35f) {
+        rx = fieldLoc.robotX();
+        ry = fieldLoc.robotY();
+        rdeg = fieldLoc.robotDeg();
+    } else {
+        sim.getPoseRelativeToStart(rx, ry, rdeg);
+    }
+    float rad = rdeg * (float)M_PI / 180.0f;
+    float c = cosf(rad), s = sinf(rad);
+    for (int i = 0; i < n; i++) {
+        float dx = fieldMap.banX(i) - rx;
+        float dy = fieldMap.banY(i) - ry;
+        outLx[i] = dx * c - dy * s;
+        outLy[i] = dx * s + dy * c;
+    }
+    return n;
+}
+
 static bool simMode = true;      // výchozí sim_viz.py (lidar_viz.py po připojení pošle "VIZ")
 static bool autoFov = true;      // na startu 180°, po vyjetí do pole automaticky 360°
 static bool gyroZeroed = false;  // true po vynulování gyra RBCX na startovní úhel 0.0°
@@ -365,8 +404,10 @@ static void obnovMapuPoZastaveni() {
         if (lidar.hasNewScan()) {
             lastRaw = lidar.getCompletedScan(scanPoints, MAX_LIDAR_POINTS);
             int valid = 0, bCnt = 0, sCnt = 0, tCnt = 0, rCnt = 0;
+            float banLx[8], banLy[8];
+            int banCnt = pripravLokalniBany(banLx, banLy);
             FilterPipeline::apply(scanPoints, lastRaw, config, valid);
-            BoxDetector::process(scanPoints, lastRaw, detectedBoxes, bCnt);
+            BoxDetector::process(scanPoints, lastRaw, detectedBoxes, bCnt, 250.0f, 3, 3.2f, banLx, banLy, banCnt);
             staticMap.update(scanPoints, lastRaw, detectedBoxes, bCnt);
             staticMap.getStaticBoxes(staticBoxes, sCnt, 3);
             staticMap.getStaticTargets(staticTargets, tCnt, staticRoute, rCnt, 4, config.fov_limited);
@@ -411,6 +452,7 @@ static void obnovMapuPoZastaveni() {
                     fieldLoc.lastK() >= minK && fieldLoc.lastErrorMm() < 75.0f;
     sim.syncFromStaticMap(anchorOk, fieldLoc.robotX(), fieldLoc.robotY(), fieldLoc.robotDeg(),
                           fieldLoc.lastK(), fieldLoc.lastErrorMm());
+    zpracujVyrazenouSvicku();
     odesliSimStavTed(true);
 }
 
@@ -441,6 +483,7 @@ static void vyresPrekazkuAPreplanuj(float prekazkaMm) {
              "BACHA PŘEKÁŽKA (%.0f mm)! Zastaveno%s, mapa aktualizována -> přehodnocuji trasu!",
              prekazkaMm, vzaduVolno ? " + couvnuto 13 cm" : "");
     sim.triggerReplan(msg);
+    zpracujVyrazenouSvicku();
     odesliSimStavTed(true);
 }
 
@@ -459,6 +502,7 @@ static void provedPresnyDojezdNaSvicku(const Sim::Action& a) {
         sim.addLog(msg);
         obnovMapuPoZastaveni();
         sim.triggerReplan("Stěna mezi robotem a svíčkou – přeplánuji nájezd z otevřené strany!");
+        zpracujVyrazenouSvicku();
         odesliSimStavTed(true);
         return;
     }
@@ -498,6 +542,7 @@ static void provedPresnyDojezdNaSvicku(const Sim::Action& a) {
         if (mk.blokovanoStenou) {
             obnovMapuPoZastaveni();
             sim.triggerReplan("Po dotočení zjištěna stěna před svíčkou – přeplánuji nájezd!");
+            zpracujVyrazenouSvicku();
             odesliSimStavTed(true);
             return;
         }
@@ -767,8 +812,10 @@ void loop() {
         int rawCount = lidar.getCompletedScan(scanPoints, MAX_LIDAR_POINTS);
         int validCount = 0, boxCount = 0, staticCount = 0, targetCount = 0, routeCount = 0;
 
+        float banLx[8], banLy[8];
+        int banCnt = pripravLokalniBany(banLx, banLy);
         FilterPipeline::apply(scanPoints, rawCount, config, validCount);
-        BoxDetector::process(scanPoints, rawCount, detectedBoxes, boxCount);
+        BoxDetector::process(scanPoints, rawCount, detectedBoxes, boxCount, 250.0f, 3, 3.2f, banLx, banLy, banCnt);
         staticMap.update(scanPoints, rawCount, detectedBoxes, boxCount);
         staticMap.getStaticBoxes(staticBoxes, staticCount, 3);
         staticMap.getStaticTargets(staticTargets, targetCount, staticRoute, routeCount, 3, config.fov_limited);
@@ -834,6 +881,7 @@ void loop() {
                             fieldLoc.lastK() >= minK && fieldLoc.lastErrorMm() < 75.0f;
             sim.syncFromStaticMap(anchorOk, fieldLoc.robotX(), fieldLoc.robotY(), fieldLoc.robotDeg(),
                                   fieldLoc.lastK(), fieldLoc.lastErrorMm());
+            zpracujVyrazenouSvicku();
         }
 
         // Pokud je aktivní lidar_viz.py, pošli kompletní JSON rámec V JEDNOM TCP PAKETU!
