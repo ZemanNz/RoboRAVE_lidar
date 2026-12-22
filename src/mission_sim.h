@@ -538,7 +538,7 @@ private:
     int16_t _rawX[72];
     int16_t _rawY[72];
     int     _rawPreviewCount = 0;
-    float   _rawRangeMm      = 2200.0f;
+    float   _rawRangeMm      = 2800.0f;
     bool    _rawFovLimited   = true;
     float   _rawAngleOffset  = 180.0f;
 

@@ -2198,7 +2198,7 @@ public:
                     if (tt.missed == 0) score += 10.0f;
 
                     // 5. Penalizace na samém okraji dosahu (často zeď místnosti / odraz)
-                    if (distMm > 2000.0f) score -= 12.0f;
+                    if (distMm > 2650.0f) score -= 12.0f;
 
                     pool[poolCount] = tt.target;
                     poolScore[poolCount] = score;

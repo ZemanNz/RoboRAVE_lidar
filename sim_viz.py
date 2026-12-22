@@ -1330,7 +1330,7 @@ class SimViz:
             if inner.collidepoint(a) or inner.collidepoint(b):
                 pygame.draw.line(self.scr, WHITE, a, b, 2)
 
-        # 4. Svíčky + nájezdové šipky
+        # 4. Svíčky + nájezdové šipky + počet potvrzení (hits)
         for idx, c in enumerate(cands):
             cp = m2s(c[0], c[1])
             if not inner.collidepoint(cp):
@@ -1341,7 +1341,8 @@ class SimViz:
                 pygame.draw.circle(self.scr, ACCENT, wp, 2)
             pygame.draw.circle(self.scr, ORANGE, cp, 5)
             pygame.draw.circle(self.scr, YELLOW, cp, 2)
-            lbl = self.f_s.render(f"#{idx+1}", True, TEXT)
+            hits_txt = f" ({c[5]}×)" if (len(c) >= 6 and raw_pts) else ""
+            lbl = self.f_s.render(f"#{idx+1}{hits_txt}", True, TEXT)
             self.scr.blit(lbl, (cp[0] + 6, cp[1] - 7))
 
         # 5. Start (0,0) + robot
@@ -1368,9 +1369,9 @@ class SimViz:
         sm_anchors = st.get("sm_anchors", []) if st else []
         raw_pts = st.get("raw", []) if st else []
 
-        # Společné hranice pro obě mapy (snadné přímé porovnání 1:1!)
-        xs = [0.0, loc_x, -1000.0, 1000.0]
-        ys = [-200.0, loc_y, 2200.0]
+        # Společné hranice pro obě mapy (přizpůsobené většímu poli do 2,8 m)
+        xs = [0.0, loc_x, -1250.0, 1250.0]
+        ys = [-200.0, loc_y, 2800.0]
         for c in sm_cands:
             xs.append(float(c[0])); ys.append(float(c[1]))
         if self.orig_static_map:

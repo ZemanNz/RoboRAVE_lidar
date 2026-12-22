@@ -1617,7 +1617,7 @@ class DualLidarVisualizer:
         self.fov_limited = True
         self.auto_fov_enabled = True  # 180° start kužel -> 360° plný rozhled po [L] v poli
         self.min_range = 130
-        self.max_range = 2400
+        self.max_range = 2800
         self.min_intensity = 15
         self.view_span_mm = 3500.0
 

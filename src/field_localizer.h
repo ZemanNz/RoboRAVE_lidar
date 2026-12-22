@@ -458,7 +458,7 @@ public:
             float dCurr = hypotf(cx - rx, cy - ry);
 
             int bestIdx = -1;
-            float bestD = 280.0f;
+            float bestD = 300.0f;
             for (int j = 0; j < _count; j++) {
                 if (matched[j]) continue;
                 float dm = hypotf(_items[j].target.candle_x - cx, _items[j].target.candle_y - cy);
@@ -472,15 +472,16 @@ public:
                 it.target.hits = it.hits;
                 it.target.is_visible = true;
 
-                // Pravidlo ZBLÍZKA VIDÍME LÍP (ustálení prvních 6 snímků / zóna <= 1 m / blíže než dřív)
+                // Pravidlo ZBLÍZKA VIDÍME LÍP (ustálení prvních 6 snímků / zóna <= 1.2 m / blíže než dřív)
                 bool isWarmup    = (it.hits <= 6);
-                bool inCloseZone = (dCurr <= 1000.0f);
+                bool inCloseZone = (dCurr <= 1200.0f);
                 bool isCloser    = (dCurr < it.bestViewDistMm + 35.0f);
 
                 if (isWarmup || inCloseZone || isCloser) {
                     if (dCurr < it.bestViewDistMm) it.bestViewDistMm = dCurr;
 
-                    const float alpha = 0.18f;
+                    // Zblízka zpřesňuj rychleji (0.35), ze startu průměruj hladce (0.18)
+                    const float alpha = (inCloseZone && !isWarmup) ? 0.35f : 0.18f;
                     it.target.candle_x   = (1.0f - alpha) * it.target.candle_x + alpha * cx;
                     it.target.candle_y   = (1.0f - alpha) * it.target.candle_y + alpha * cy;
                     it.target.waypoint_x = (1.0f - alpha) * it.target.waypoint_x + alpha * wpx;

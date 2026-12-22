@@ -102,10 +102,10 @@ D200Driver      lidar(Serial2, LIDAR_RX_PIN, LIDAR_TX_PIN);
 CommProtocol    comm(Serial);
 Sim::MissionSim sim;
 
-// Výchozí nastavení pro náš robot a menší pole
+// Výchozí nastavení pro náš robot a větší hřiště (2,8 m)
 FilterConfig config = {
     .min_range_mm       = 130.0f,   // mrtvá zóna D200
-    .max_range_mm       = 2200.0f,  // výchozí rozsah 2,2 m
+    .max_range_mm       = 2800.0f,  // výchozí rozsah 2,8 m
     .min_intensity      = 15,
     .fov_limited        = true,     // na startu jen předních 180° (v poli automaticky 360°)
     .fov_angle_deg      = 180.0f,
@@ -415,13 +415,14 @@ static void provedAkciNaRobotovi(const Sim::Action& a) {
     }
     sim.addLog(msg);
 
-    // Po každém přejezdu (např. dojezd na 38 cm šipku před svíčkou) v měřítku 1:1
-    // načti 3 čerstvé klidové skeny, aktualizuj statickou mapu (stěny i nové svíčky) a srovnej pozici z kotev
-    if (ok && a.cmd == CMD_JED_MM && sim.getScale() >= 0.95f) {
+    // Po každém přejezdu / otočení v měřítku 1:1 vyčisti starou lokální staticMap (duchy z jiné polohy!),
+    // načti 4 čerstvé klidové skeny, aktualizuj GlobalFieldMap (stěny i nové svíčky) a srovnej pozici z kotev
+    if (ok && (a.cmd == CMD_JED_MM || a.cmd == CMD_OTOC_O) && sim.getScale() >= 0.95f) {
+        staticMap.reset();
         int fresh = 0;
         uint32_t t0 = millis();
         if (lidar.hasNewScan()) lidar.getCompletedScan(scanPoints, MAX_LIDAR_POINTS);
-        while (fresh < 3 && millis() - t0 < 1000) {
+        while (fresh < 4 && millis() - t0 < 1200) {
             lidar.update(config);
             aktualizujStavRbcx();
             if (lidar.hasNewScan()) {
@@ -430,8 +431,8 @@ static void provedAkciNaRobotovi(const Sim::Action& a) {
                 FilterPipeline::apply(scanPoints, raw, config, valid);
                 BoxDetector::process(scanPoints, raw, detectedBoxes, bCnt);
                 staticMap.update(scanPoints, raw, detectedBoxes, bCnt);
-                staticMap.getStaticBoxes(staticBoxes, sCnt, 3);
-                staticMap.getStaticTargets(staticTargets, tCnt, staticRoute, rCnt, 3);
+                staticMap.getStaticBoxes(staticBoxes, sCnt, 2);
+                staticMap.getStaticTargets(staticTargets, tCnt, staticRoute, rCnt, 2);
                 const BoundingBox* lb = (sCnt >= 2) ? staticBoxes : detectedBoxes;
                 int lbc = (sCnt >= 2) ? sCnt : bCnt;
                 if (fieldLoc.isLocked() && lbc >= 2) {
@@ -447,7 +448,9 @@ static void provedAkciNaRobotovi(const Sim::Action& a) {
                 } else {
                     sim.getPoseRelativeToStart(rx, ry, rdeg);
                 }
-                fieldMap.ingestTargets(staticTargets, tCnt, rx, ry, rdeg);
+                if (tCnt > 0) {
+                    fieldMap.ingestTargets(staticTargets, tCnt, rx, ry, rdeg);
+                }
                 fresh++;
             }
             delay(2);
@@ -456,8 +459,11 @@ static void provedAkciNaRobotovi(const Sim::Action& a) {
         aktualizujStatickouMapuVSim(cCnt);
         bool anchorOk = fieldLoc.isLocked() && fieldLoc.confidence() >= 0.65f &&
                         fieldLoc.lastK() >= 3 && fieldLoc.lastErrorMm() < 75.0f;
-        sim.syncFromStaticMap(anchorOk, fieldLoc.robotX(), fieldLoc.robotY(), fieldLoc.robotDeg(),
-                              fieldLoc.lastK(), fieldLoc.lastErrorMm());
+        if (a.cmd == CMD_JED_MM) {
+            sim.syncFromStaticMap(anchorOk, fieldLoc.robotX(), fieldLoc.robotY(), fieldLoc.robotDeg(),
+                                  fieldLoc.lastK(), fieldLoc.lastErrorMm());
+        }
+        odesliSimStavTed(true);
     }
 }
 
@@ -619,14 +625,17 @@ void loop() {
             fieldLoc.estimatePose(locBoxes, locBoxCount);
         }
 
-        // Krmení kumulativní statické mapy hřiště ("zblízka víme líp")
-        float locX = fieldLoc.isLocked() ? fieldLoc.robotX() : 0.0f;
-        float locY = fieldLoc.isLocked() ? fieldLoc.robotY() : 0.0f;
-        float locDeg = fieldLoc.isLocked() ? fieldLoc.robotDeg() : 0.0f;
-        if (!fieldLoc.isLocked() || fieldLoc.confidence() > 0.3f) {
-            fieldMap.ingestTargets(staticTargets, targetCount, locX, locY, locDeg);
+        // Krmení kumulativní statické mapy hřiště ("zblízka víme líp") — na startu průběžně,
+        // v poli jen po čerstvém zastavení v provedAkciNaRobotovi (bez duchů z pohybu!)
+        if (!sim.isInField()) {
+            float locX = fieldLoc.isLocked() ? fieldLoc.robotX() : 0.0f;
+            float locY = fieldLoc.isLocked() ? fieldLoc.robotY() : 0.0f;
+            float locDeg = fieldLoc.isLocked() ? fieldLoc.robotDeg() : 0.0f;
+            if (!fieldLoc.isLocked() || fieldLoc.confidence() > 0.3f) {
+                fieldMap.ingestTargets(staticTargets, targetCount, locX, locY, locDeg);
+            }
         }
-        int confirmedCount = fieldMap.getConfirmed(confirmedMapTargets, MAX_DETECTED_BOXES, 5);
+        int confirmedCount = fieldMap.getConfirmed(confirmedMapTargets, MAX_DETECTED_BOXES, sim.isInField() ? 3 : 5);
 
         // Aktualizuj data pro sim_viz.py (obdélníková statická mapa + kotvy + surové body)
         sim.setLiveTargets(staticTargets, targetCount, lidar.getScanFps(), staticMap.getTotalScans());
