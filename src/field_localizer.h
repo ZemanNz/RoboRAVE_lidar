@@ -122,44 +122,18 @@ public:
         return true;
     }
 
-    bool lockFromTargets(const TargetDetail* targets, int n) {
-        BoundingBox boxes[MAX_REFS];
-        int cnt = 0;
-        for (int i = 0; i < n && cnt < MAX_REFS; i++) {
-            BoundingBox b = targets[i].box;
-            // Střed kotvy ukotvíme přímo na potvrzenou pozici v souřadnicích startu
-            b.cx = targets[i].candle_x;
-            b.cy = targets[i].candle_y;
-            if (b.span_mm < 10.0f) {
-                b.width = (targets[i].type == TARGET_SOLO) ? 60.0f : 300.0f;
-                b.height = (targets[i].type == TARGET_CORNER) ? 300.0f : 80.0f;
-                b.span_mm = hypotf(b.width, b.height);
-            }
-            b.is_solo_candle = (targets[i].type == TARGET_SOLO);
-            boxes[cnt++] = b;
-        }
-        return lockMap(boxes, cnt);
-    }
-
-    // Doplní nově objevenou 100% potvrzenou svíčku jako další kotvu (původní startovní kotvy NIKDY nepřepisuje!)
-    bool tryAddConfirmedAnchor(const TargetDetail& worldTarget) {
+    // Doplní nově objevený stabilní BoundingBox v poli jako 4. kotvu (STŘED BOXU na STŘED BOXU!).
+    // Původní startovní kotvy se NIKDY nepřepisují.
+    bool tryAddConfirmedBoxAnchor(const BoundingBox& worldBox) {
         if (!_locked || _refCount >= MAX_REFS) return false;
+        if (worldBox.cy < 20.0f || worldBox.cy > 3800.0f || fabsf(worldBox.cx) > 2600.0f) return false;
         for (int i = 0; i < _refCount; i++) {
-            if (hypotf(worldTarget.candle_x - _refs[i].cx, worldTarget.candle_y - _refs[i].cy) < 480.0f) {
+            if (hypotf(worldBox.cx - _refs[i].cx, worldBox.cy - _refs[i].cy) < 600.0f) {
                 return false;
             }
         }
-        BoundingBox b = worldTarget.box;
-        b.cx = worldTarget.candle_x;
-        b.cy = worldTarget.candle_y;
-        if (b.span_mm < 10.0f) {
-            b.width = (worldTarget.type == TARGET_SOLO) ? 60.0f : 300.0f;
-            b.height = (worldTarget.type == TARGET_CORNER) ? 300.0f : 80.0f;
-            b.span_mm = hypotf(b.width, b.height);
-        }
-        b.is_solo_candle = (worldTarget.type == TARGET_SOLO);
-        _refs[_refCount] = b;
-        _refSizes[_refCount] = classifyBoxSize(b);
+        _refs[_refCount] = worldBox;
+        _refSizes[_refCount] = classifyBoxSize(worldBox);
         _refCount++;
         return true;
     }
@@ -409,13 +383,14 @@ private:
         float tx, ty, th;
         rigidTransform2D(sx, sy, dx, dy, k, tx, ty, th);
 
-        // 3b. Kontrola souladu s kalibrovaným gyroskopem (vyloučí 180° přetočení i u 2 kotev!)
+        // 3b. Pomoc kalibrovaného gyra POUZE pro k == 2 (vyloučí 180° přetočení u 2 kotev;
+        //     u k >= 3 je orientovaný trojúhelník geometricky jednoznačný a gyro ho nikdy nezahodí!)
         float penalty = 0.0f;
-        if (hasGyroPrior) {
+        if (k == 2 && hasGyroPrior) {
             float degCur = flWrapDeg360(th * 180.0f / (float)M_PI);
             float gyroDiff = fabsf(flWrapDeg180(degCur - gyroRelDeg));
-            if (gyroDiff > 24.0f) return;
-            penalty += gyroDiff * 15.0f;
+            if (gyroDiff > 35.0f) return;
+            penalty += gyroDiff * 12.0f;
         }
 
         // 4. Ochrana pro k == 2 proti otočení o 180°
@@ -512,7 +487,7 @@ public:
             float dCurr = hypotf(cx - rx, cy - ry);
 
             int bestIdx = -1;
-            float bestD = 300.0f;
+            float bestD = 340.0f;
             for (int j = 0; j < _count; j++) {
                 if (matched[j]) continue;
                 float dm = hypotf(_items[j].target.candle_x - cx, _items[j].target.candle_y - cy);
@@ -526,20 +501,28 @@ public:
                 it.target.hits = it.hits;
                 it.target.is_visible = true;
 
-                // Pravidlo ZBLÍZKA VIDÍME LÍP (ustálení prvních 6 snímků / zóna <= 1.2 m / blíže než dřív)
+                // Pravidlo ZBLÍZKA VIDÍME LÍP (ustálení prvních 6 snímků / zóna <= 1.1 m / blíže než dřív)
                 bool isWarmup    = (it.hits <= 6);
-                bool inCloseZone = (dCurr <= 1200.0f);
+                bool inCloseZone = (dCurr <= 1100.0f);
                 bool isCloser    = (dCurr < it.bestViewDistMm + 35.0f);
 
                 if (isWarmup || inCloseZone || isCloser) {
                     if (dCurr < it.bestViewDistMm) it.bestViewDistMm = dCurr;
 
-                    // Zblízka zpřesňuj rychleji (0.35), ze startu průměruj hladce (0.18)
-                    const float alpha = (inCloseZone && !isWarmup) ? 0.35f : 0.18f;
+                    const float alpha = 0.18f;  // Hladké EMA průměrování jako v lidar_viz.py (žádné skokové překreslení šumem)
                     it.target.candle_x   = (1.0f - alpha) * it.target.candle_x + alpha * cx;
                     it.target.candle_y   = (1.0f - alpha) * it.target.candle_y + alpha * cy;
                     it.target.waypoint_x = (1.0f - alpha) * it.target.waypoint_x + alpha * wpx;
                     it.target.waypoint_y = (1.0f - alpha) * it.target.waypoint_y + alpha * wpy;
+
+                    // Ulož také světový střed BoundingBoxu (pro případné přidání 4. kotvy)
+                    float bcx, bcy;
+                    toWorld(loc.box.cx, loc.box.cy, bcx, bcy);
+                    it.target.box = loc.box;
+                    it.target.box.cx = (1.0f - alpha) * it.worldBoxCx + alpha * bcx;
+                    it.target.box.cy = (1.0f - alpha) * it.worldBoxCy + alpha * bcy;
+                    it.worldBoxCx = it.target.box.cx;
+                    it.worldBoxCy = it.target.box.cy;
 
                     float adx = loc.approach_dx * c + loc.approach_dy * s;
                     float ady = -loc.approach_dx * s + loc.approach_dy * c;
@@ -548,11 +531,17 @@ public:
                     float al = hypotf(it.target.approach_dx, it.target.approach_dy);
                     if (al > 0.01f) { it.target.approach_dx /= al; it.target.approach_dy /= al; }
 
-                    // Priorita rohu: potvrzený ROH (2 stěny) se neshazuje zpět na 1 stěnu
+                    // Hierarchie tvarů: potvrzený ROH (2 stěny) ani potvrzená STĚNA se po ustálení neshazují na SOLO
                     if (loc.type == TARGET_CORNER) {
                         it.target.type = TARGET_CORNER;
-                    } else if (!(it.target.type == TARGET_CORNER && !isWarmup && it.target.wall_count >= 2)) {
-                        it.target.type = loc.type;
+                    } else if (loc.type == TARGET_WALL) {
+                        if (!(it.target.type == TARGET_CORNER && !isWarmup && it.target.wall_count >= 2)) {
+                            it.target.type = TARGET_WALL;
+                        }
+                    } else {
+                        if (isWarmup || it.target.wall_count == 0) {
+                            it.target.type = TARGET_SOLO;
+                        }
                     }
 
                     if (loc.wall_count >= 2) {
@@ -569,15 +558,16 @@ public:
                             toWorld(loc.walls[0].x2, loc.walls[0].y2, it.target.walls[0].x2, it.target.walls[0].y2);
                             it.target.walls[0].length_mm = loc.walls[0].length_mm;
                         }
-                    } else if (it.target.type == TARGET_SOLO && isWarmup) {
+                    } else if (it.target.type == TARGET_SOLO) {
                         it.target.wall_count = 0;
                     }
                     it.target.travel_dist_mm = hypotf(it.target.waypoint_x, it.target.waypoint_y);
                 }
             } else if (_count < MAX_TARGETS) {
+                // Pravidla soutěže: min. rozestup svíček je 800 mm -> 600 mm spolehlivě zakáže falešné duplikáty u stěn!
                 bool tooClose = false;
                 for (int j = 0; j < _count; j++) {
-                    if (hypotf(cx - _items[j].target.candle_x, cy - _items[j].target.candle_y) < 480.0f) {
+                    if (hypotf(cx - _items[j].target.candle_x, cy - _items[j].target.candle_y) < 600.0f) {
                         tooClose = true;
                         break;
                     }
@@ -591,11 +581,18 @@ public:
                     it.target.candle_y = cy;
                     it.target.waypoint_x = wpx;
                     it.target.waypoint_y = wpy;
+                    toWorld(loc.box.cx, loc.box.cy, it.worldBoxCx, it.worldBoxCy);
+                    it.target.box.cx = it.worldBoxCx;
+                    it.target.box.cy = it.worldBoxCy;
                     it.target.approach_dx = loc.approach_dx * c + loc.approach_dy * s;
                     it.target.approach_dy = -loc.approach_dx * s + loc.approach_dy * c;
-                    for (int w = 0; w < loc.wall_count && w < 2; w++) {
-                        toWorld(loc.walls[w].x1, loc.walls[w].y1, it.target.walls[w].x1, it.target.walls[w].y1);
-                        toWorld(loc.walls[w].x2, loc.walls[w].y2, it.target.walls[w].x2, it.target.walls[w].y2);
+                    if (loc.type == TARGET_SOLO) {
+                        it.target.wall_count = 0;
+                    } else {
+                        for (int w = 0; w < loc.wall_count && w < 2; w++) {
+                            toWorld(loc.walls[w].x1, loc.walls[w].y1, it.target.walls[w].x1, it.target.walls[w].y1);
+                            toWorld(loc.walls[w].x2, loc.walls[w].y2, it.target.walls[w].x2, it.target.walls[w].y2);
+                        }
                     }
                     it.target.travel_dist_mm = hypotf(wpx, wpy);
                     it.target.is_visible = true;
@@ -630,6 +627,8 @@ private:
         TargetDetail target;
         int          hits;
         float        bestViewDistMm;
+        float        worldBoxCx;
+        float        worldBoxCy;
     };
     Item     _items[MAX_TARGETS];
     int      _count = 0;

@@ -1849,7 +1849,7 @@ public:
                 tb.box.span_mm = sqrtf(tb.box.width * tb.box.width + tb.box.height * tb.box.height);
                 tb.box.dist_mm = sqrtf(tb.box.cx * tb.box.cx + tb.box.cy * tb.box.cy);
                 tb.box.point_count = (tb.box.point_count + lb.point_count) / 2;
-                tb.box.is_solo_candle = lb.is_solo_candle;
+                tb.box.is_solo_candle = (tb.box.span_mm < 160.0f);
 
                 tb.hits++;
                 tb.missed = 0;
@@ -1992,9 +1992,7 @@ public:
 
                     // Stěny: vyhlazení se zachováním stejné orientace úsečky
                     if (tt.target.type == TARGET_SOLO) {
-                        if (stabBox.span_mm < 160.0f || stabBox.is_solo_candle) {
-                            tt.target.wall_count = 0;
-                        }
+                        tt.target.wall_count = 0;  // Volná svíčka nesmí nikdy nést starou falešnou stěnu!
                     } else if (tt.target.type == TARGET_CORNER) {
                         tt.target.wall_count = 2;
                         if (liveT.wall_count == 2) {
@@ -2163,11 +2161,16 @@ public:
     }
 
     // Získá potvrzené detailní cíle a optimální trasu hašení (počítáno 100% na ESP32)
-    // Výběr TOP 4 podle kombinovaného skóre (stabilita se stropem + tvar + vzdálenost + čerstvost)
-    // a rozestupu, aby vzdálený osamocený šum nebo duplikát nepřetlačil reálnou svíčku.
+    // Výběr TOP 4 podle pravidel soutěže (4 svíčky: 1 volná + 3 se stěnami, rozestup >= 800 mm):
+    // - V režimu 180° na startu filtruje jen dopřednou polorovinu (Y >= 30 mm), v poli bere plných 360°!
+    // - Hlavní váhu má dlouhodobá stabilita (hits), tvar je jen jemný tie-breaker (aby šum stěny nepřebil svíčku).
+    // - Rozestup min. 600 mm spolehlivě odfiltruje falešné duplikáty na koncích stěn L-rohu / U-boxu.
+    // - Pravidlo max. 1 volné svíčky (SOLO): pokud je víc kandidátů se stěnami, nepustí 2. falešnou SOLO,
+    //   ale pokud jsou v poli vidět jen 4 objekty (i kdyby vzdálená stěna zatím nebyla vidět), vezme všechny 4.
     void getStaticTargets(TargetDetail* outTargets, int& outCount,
                           int* outRoute, int& routeCount,
-                          int minHits = 3) const
+                          int minHits = 3,
+                          bool fovLimited180 = false) const
     {
         outCount = 0;
         routeCount = 0;
@@ -2179,31 +2182,31 @@ public:
         for (int i = 0; i < MAX_TRACKED_BOXES; i++) {
             const TrackedTarget& tt = _trackedTargets[i];
             if (tt.active && tt.hits >= minHits) {
-                // Svíčka musí ležet před robotem v poli (Y >= 30 mm)
-                if (tt.target.candle_y >= 30.0f) {
-                    float distMm = hypotf(tt.target.candle_x, tt.target.candle_y);
+                // Na startu (180° FoV) jen před robotem; po vjezdu do pole (360° FoV) celé okolí robota!
+                if (fovLimited180 && tt.target.candle_y < 30.0f) continue;
 
-                    // 1. Stabilita se stropem (po ~20 skenech už starý šum vzadu nezískává výhodu)
-                    int cappedHits = (tt.hits < 20) ? tt.hits : 20;
-                    float score = cappedHits * 2.0f;
+                float distMm = hypotf(tt.target.candle_x, tt.target.candle_y);
+                if (distMm < 130.0f) continue;
 
-                    // 2. Bonus za ověřený tvar se stěnami (CORNER pokrývá i 2 viděné stěny U-boxu)
-                    if (tt.target.type == TARGET_CORNER)    score += 35.0f;
-                    else if (tt.target.type == TARGET_WALL) score += 25.0f;
+                // 1. Hlavní váha: dlouhodobá stabilita (až 30 skenů * 2.5 = 75 b)
+                int cappedHits = (tt.hits < 30) ? tt.hits : 30;
+                float score = cappedHits * 2.5f;
 
-                    // 3. Penalizace za vzdálenost od robota (1 m -> -25 b, 2.1 m -> -52.5 b)
-                    score -= (distMm / 1000.0f) * 25.0f;
+                // 2. Jemný bonus za stěny (nepřebije stabilní volnou svíčku krátkým zábleskem stěny!)
+                if (tt.target.type == TARGET_CORNER)    score += 12.0f;
+                else if (tt.target.type == TARGET_WALL) score += 8.0f;
 
-                    // 4. Bonus za čerstvé potvrzení v posledním skenu
-                    if (tt.missed == 0) score += 10.0f;
+                // 3. Mírná preference bližších cílů a čerstvého vidění
+                score -= (distMm / 1000.0f) * 18.0f;
+                if (tt.missed == 0) score += 8.0f;
+                if (distMm > 2650.0f) score -= 12.0f;
 
-                    // 5. Penalizace na samém okraji dosahu (často zeď místnosti / odraz)
-                    if (distMm > 2650.0f) score -= 12.0f;
-
-                    pool[poolCount] = tt.target;
-                    poolScore[poolCount] = score;
-                    poolCount++;
+                pool[poolCount] = tt.target;
+                if (pool[poolCount].type == TARGET_SOLO) {
+                    pool[poolCount].wall_count = 0;
                 }
+                poolScore[poolCount] = score;
+                poolCount++;
             }
         }
 
@@ -2217,17 +2220,37 @@ public:
             }
         }
 
-        // Vybrat max 4 vzájemně oddělené cíle (min. rozestup 450 mm proti duplikátům)
-        const float MIN_TARGET_SEP_MM = 450.0f;
+        // Průchod 1: Vybrat max 4 cíle s rozestupem >= 600 mm a MAX 1 volnou svíčkou (pravidlo soutěže: 1 volná + 3 se stěnami)
+        const float MIN_TARGET_SEP_MM = 600.0f;
+        bool usedPool[MAX_TRACKED_BOXES] = {false};
+        int soloSelected = 0;
+
         for (int i = 0; i < poolCount && outCount < MAX_DETECTED_BOXES; i++) {
+            if (pool[i].type == TARGET_SOLO && soloSelected >= 1) continue;
             bool tooClose = false;
             for (int k = 0; k < outCount; k++) {
                 float sep = hypotf(pool[i].candle_x - outTargets[k].candle_x,
                                    pool[i].candle_y - outTargets[k].candle_y);
-                if (sep < MIN_TARGET_SEP_MM) {
-                    tooClose = true;
-                    break;
-                }
+                if (sep < MIN_TARGET_SEP_MM) { tooClose = true; break; }
+            }
+            if (!tooClose) {
+                outTargets[outCount] = pool[i];
+                outTargets[outCount].id = outCount + 1;
+                outCount++;
+                usedPool[i] = true;
+                if (pool[i].type == TARGET_SOLO) soloSelected++;
+            }
+        }
+
+        // Průchod 2 (záchrana vzdálené svíčky): pokud zatím nemáme 4 cíle, doplň zbylé oddělené kandidáty,
+        // jejichž stěna z dálky ještě nemusela být vidět.
+        for (int i = 0; i < poolCount && outCount < MAX_DETECTED_BOXES; i++) {
+            if (usedPool[i]) continue;
+            bool tooClose = false;
+            for (int k = 0; k < outCount; k++) {
+                float sep = hypotf(pool[i].candle_x - outTargets[k].candle_x,
+                                   pool[i].candle_y - outTargets[k].candle_y);
+                if (sep < MIN_TARGET_SEP_MM) { tooClose = true; break; }
             }
             if (!tooClose) {
                 outTargets[outCount] = pool[i];

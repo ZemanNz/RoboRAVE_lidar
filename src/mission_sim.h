@@ -325,19 +325,20 @@ public:
 
             float dPos = hypotf(wx - _pose.x, wy - _pose.y);
             float dAng = fabsf(angleDiff(wh, _pose.h));
-            // Díky kontrole gyrem můžeme bezpečně opravit i větší kumulovanou chybu (až 650 mm)
             if (dPos <= 650.0f && dAng <= 28.0f && (dPos >= 15.0f || dAng >= 1.5f)) {
                 _pose.x = constrain(wx, 30.0f, FIELD_W_MM - 30.0f);
                 _pose.y = constrain(wy, 30.0f, FIELD_H_MM - 30.0f);
                 _pose.h = wh;
-                logf("KOTVY (%d cíle, chyba %.0f mm): pozice opravena o %.0f mm / %.1f°.",
-                     kMatched, errMm, dPos, dAng);
+                if (dPos >= 40.0f || dAng >= 3.5f) {
+                    logf("KOTVY (%d cíle, chyba %.0f mm): pozice srovnána o %.0f mm / %.1f°.",
+                         kMatched, errMm, dPos, dAng);
+                }
                 _dirty = true;
             }
         }
 
         // 1. Zpřesnění existujících nezhasnutých svíček (včetně stěn a nájezdového bodu)
-        // 2. Automatické přidání nově objevených svíček z GlobalFieldMap (max 4, uvnitř pole)
+        // 2. Automatické přidání nově objevených svíček z GlobalFieldMap (max 4, rozestup >= 600 mm)
         int newlyAdded = 0;
         for (int s = 0; s < _staticCount; s++) {
             const TargetDetail& st = _staticMapTargets[s];
@@ -346,7 +347,7 @@ public:
             robotToWorld(_start, st.waypoint_x, st.waypoint_y, wpx, wpy);
 
             int matchIdx = -1;
-            float bestD = 280.0f;
+            float bestD = 340.0f;
             for (int c = 0; c < _candleCount; c++) {
                 float d = hypotf(_candles[c].x - cx, _candles[c].y - cy);
                 if (d < bestD) { bestD = d; matchIdx = c; }
@@ -356,14 +357,15 @@ public:
                 WorldCandle& wc = _candles[matchIdx];
                 if (wc.extinguished) continue;
                 bool typeChanged = (wc.type != (int)st.type);
+                float posShift = hypotf(wc.x - cx, wc.y - cy);
                 float wpShift = wc.fixedWp ? hypotf(wc.wpx - wpx, wc.wpy - wpy) : 0.0f;
-                wc.x = cx;
-                wc.y = cy;
+                wc.x = constrain(cx, 50.0f, FIELD_W_MM - 50.0f);
+                wc.y = constrain(cy, 50.0f, FIELD_H_MM - 50.0f);
                 wc.type = st.type;
                 if (st.type != TARGET_SOLO) {
-                    wc.wpx = wpx;
-                    wc.wpy = wpy;
-                    wc.wallDeg = bearingDeg(cx, cy, wpx, wpy);
+                    wc.wpx = constrain(wpx, 40.0f, FIELD_W_MM - 40.0f);
+                    wc.wpy = constrain(wpy, 40.0f, FIELD_H_MM - 40.0f);
+                    wc.wallDeg = bearingDeg(wc.x, wc.y, wc.wpx, wc.wpy);
                     wc.fixedWp = true;
                 } else {
                     wc.fixedWp = false;
@@ -372,26 +374,33 @@ public:
                 if (typeChanged || wpShift > 120.0f) {
                     logf("MAPA AKTUALIZOVÁNA: svíčka #%d -> %s (%d stěn).",
                          wc.id, typeName(wc.type), st.wall_count);
+                    _dirty = true;
+                } else if (posShift > 8.0f || wpShift > 12.0f) {
+                    _dirty = true;
                 }
-                _dirty = true;
             } else if (_candleCount < MAX_CANDLES) {
-                // Nově objevená svíčka musí ležet uvnitř hřiště a >= 450 mm od všech známých
-                bool inField = (cx >= 50.0f && cx <= FIELD_W_MM - 50.0f &&
-                                cy >= 50.0f && cy <= FIELD_H_MM - 50.0f);
+                // Rezerva +-250 mm pro 4. svíčku, pokud auto-fit na startu centroval jen 3 viditelné svíčky!
+                bool inField = (cx >= -250.0f && cx <= FIELD_W_MM + 250.0f &&
+                                cy >= 30.0f   && cy <= FIELD_H_MM + 250.0f);
+                float ccx = constrain(cx, 70.0f, FIELD_W_MM - 70.0f);
+                float ccy = constrain(cy, 70.0f, FIELD_H_MM - 70.0f);
+                float cwpx = constrain(wpx + (ccx - cx), 40.0f, FIELD_W_MM - 40.0f);
+                float cwpy = constrain(wpy + (ccy - cy), 40.0f, FIELD_H_MM - 40.0f);
+
                 bool tooClose = false;
                 for (int c = 0; c < _candleCount; c++) {
-                    if (hypotf(_candles[c].x - cx, _candles[c].y - cy) < 450.0f) {
+                    if (hypotf(_candles[c].x - ccx, _candles[c].y - ccy) < 600.0f) {
                         tooClose = true;
                         break;
                     }
                 }
                 if (inField && !tooClose) {
-                    float wdeg = bearingDeg(cx, cy, wpx, wpy);
-                    addCandleRaw(cx, cy, st.type, wdeg, st.type != TARGET_SOLO, wpx, wpy);
+                    float wdeg = bearingDeg(ccx, ccy, cwpx, cwpy);
+                    addCandleRaw(ccx, ccy, st.type, wdeg, st.type != TARGET_SOLO, cwpx, cwpy);
                     replaceWallsForCandle(_candles[_candleCount - 1].id, st);
                     newlyAdded++;
-                    logf("NOVÁ SVÍČKA #%d (%s) objevena za jízdy na (%.0f, %.0f) mm!",
-                         _candles[_candleCount - 1].id, typeName(st.type), cx, cy);
+                    logf("NOVÁ SVÍČKA #%d (%s) objevena v poli na (%.0f, %.0f) mm!",
+                         _candles[_candleCount - 1].id, typeName(st.type), ccx, ccy);
                     _dirty = true;
                 }
             }
