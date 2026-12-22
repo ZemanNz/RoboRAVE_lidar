@@ -1579,6 +1579,8 @@ class DualLidarVisualizer:
             print(f"[SERIAL] Připojuji k {self.port} při {self.baud} baud...")
             self.ser = serial.Serial(self.port, self.baud, timeout=0.05)
             self.ser.reset_input_buffer()
+            self.ser.write(b"VIZ\n")  # Přepne ESP32 do režimu plného streamu pro lidar_viz.py
+            self.ser.flush()
             print("[SERIAL] Připojeno!")
         except Exception as e:
             print(f"[SERIAL CHYBA] {e}")

@@ -154,6 +154,16 @@ public:
         _port.println('}');
     }
 
+    // Zpracování jednoho řádku příkazu z Pythonu (volá main.cpp)
+    bool handleCommandLine(char* cmd, FilterConfig& cfg, bool* outResetMap = nullptr) {
+        if (strncmp(cmd, "RESET_MAP", 9) == 0) {
+            if (outResetMap) *outResetMap = true;
+            _port.println(F("# ACK: RESET_MAP"));
+            return true;
+        }
+        return parseCommand(cmd, cfg);
+    }
+
     // Zpracování příchozích příkazů z Pythonu
     bool checkCommands(FilterConfig& cfg, bool* outResetMap = nullptr) {
         bool changed = false;
@@ -163,13 +173,7 @@ public:
             if (c == '\n') {
                 _rxLineBuf[_rxLineIdx] = '\0';
                 if (_rxLineIdx > 0) {
-                    if (strncmp(_rxLineBuf, "RESET_MAP", 9) == 0) {
-                        if (outResetMap) *outResetMap = true;
-                        _port.println(F("# ACK: RESET_MAP"));
-                        changed = true;
-                    } else {
-                        changed = parseCommand(_rxLineBuf, cfg);
-                    }
+                    changed = handleCommandLine(_rxLineBuf, cfg, outResetMap);
                 }
                 _rxLineIdx = 0;
             } else if (_rxLineIdx < 120) {

@@ -597,33 +597,33 @@ class SimViz:
 
         x, w = 20, PANEL_W - 40
         half = (w - 10) // 2
-        y = 66
-        self.btn_step = Button((x, y, w, 66), "▶  DALŠÍ KROK", "SIM STEP", "mezerník", big=True)
-        y += 76
-        self.btn_auto = Button((x, y, half, 44), "AUTO", None, "A")
-        self.btn_reset = Button((x + half + 10, y, half, 44), "RESET MISE", "SIM RESET", "R")
-        y += 52
-        self.btn_mode = Button((x, y, half, 44), "REŽIM", None, "M")
-        self.btn_snap = Button((x + half + 10, y, half, 44), "SNAPSHOT LIDARU", "SIM SNAP", "S")
-        y += 52
-        self.btn_place = Button((x, y, half, 44), "UMÍSTIT ROBOTA", None, "P + klik")
-        self.btn_aim = Button((x + half + 10, y, half, 44), "ZAMÍŘIT NA SVÍČKU", "SIM AIM", "T")
-        y += 52
-        self.btn_type = Button((x, y, half, 44), "NOVÁ: 1 STĚNA", None, "1/2/3 • kolečko=otoč")
-        self.btn_demo = Button((x + half + 10, y, half, 44), "DEMO SVÍČKY", "SIM DEMO", "s stěnami")
-        y += 52
-        self.btn_source = Button((x, y, half, 42), "ZDROJ: PC", None, "L")
-        self.btn_clear = Button((x + half + 10, y, half, 42), "SMAZAT SVÍČKY", "SIM CLEAR", "")
-        y += 50
+        y = 54
+        self.btn_step = Button((x, y, w, 52), "▶  DALŠÍ KROK", "SIM STEP", "mezerník", big=True)
+        y += 60
+        self.btn_auto = Button((x, y, half, 35), "AUTO", None, "A")
+        self.btn_reset = Button((x + half + 10, y, half, 35), "RESET MISE", "SIM RESET", "R")
+        y += 41
+        self.btn_mode = Button((x, y, half, 35), "REŽIM", None, "M")
+        self.btn_snap = Button((x + half + 10, y, half, 35), "SNAPSHOT LIDARU", "SIM SNAP", "S")
+        y += 41
+        self.btn_place = Button((x, y, half, 35), "UMÍSTIT ROBOTA", None, "P + klik")
+        self.btn_aim = Button((x + half + 10, y, half, 35), "ZAMÍŘIT NA SVÍČKU", "SIM AIM", "T")
+        y += 41
+        self.btn_type = Button((x, y, half, 35), "NOVÁ: 1 STĚNA", None, "1 / 2 / 3")
+        self.btn_demo = Button((x + half + 10, y, half, 35), "DEMO SVÍČKY", "SIM DEMO", "s stěnami")
+        y += 41
+        self.btn_source = Button((x, y, half, 35), "ZDROJ: PC", None, "L")
+        self.btn_clear = Button((x + half + 10, y, half, 35), "SMAZAT SVÍČKY", "SIM CLEAR", "")
+        y += 41
         third = (w - 20) // 3
-        self.btn_real = Button((x, y, third, 42), "ROBOT: ZAP", None, "B")
-        self.btn_scale = Button((x + third + 10, y, third, 42), "MĚŘÍTKO: 0.5×", None, "K")
-        self.btn_stop = Button((x + 2 * (third + 10), y, third, 42), "STOP", "SIM STOP", "X")
+        self.btn_real = Button((x, y, third, 35), "ROBOT: ZAP", None, "B")
+        self.btn_scale = Button((x + third + 10, y, third, 35), "MĚŘÍTKO: 0.5×", None, "K")
+        self.btn_stop = Button((x + 2 * (third + 10), y, third, 35), "STOP", "SIM STOP", "X")
         self.buttons = [self.btn_step, self.btn_auto, self.btn_reset, self.btn_mode, self.btn_snap,
                         self.btn_place, self.btn_aim, self.btn_type, self.btn_demo,
                         self.btn_source, self.btn_clear,
                         self.btn_real, self.btn_scale, self.btn_stop]
-        self.panel_info_y = y + 54
+        self.panel_info_y = y + 44
 
     def sync_local(self):
         for txt in self.local_sim.pop_logs():
@@ -653,6 +653,7 @@ class SimViz:
     def open_serial(self):
         try:
             self.ser = serial.Serial(self.port, self.baud, timeout=0)
+            self.ser.write(b"SIM PING\n")  # Přepne ESP32 do režimu sim_viz.py
             self.add_log(f"Připojeno k {self.port} @ {self.baud} Bd", GREEN)
         except Exception as e:
             self.ser = None
@@ -983,8 +984,11 @@ class SimViz:
 
         src_name = "Python" if self.local_mode else "ESP32"
         self.scr.blit(self.f_b.render(f"Průběh mise ({src_name}):", True, ACCENT), (20, y))
-        y += 23
-        log_area = pygame.Rect(16, y, PANEL_W - 32, WIN_H - y - 12)
+        y += 22
+        radar_h = 286
+        radar_top = WIN_H - radar_h - 10
+        log_h = max(90, radar_top - y - 10)
+        log_area = pygame.Rect(16, y, PANEL_W - 32, log_h)
         pygame.draw.rect(self.scr, (16, 18, 22), log_area, border_radius=6)
         lines = []
         for ts, txt, col in self.logs:
@@ -998,6 +1002,84 @@ class SimViz:
                 self.scr.blit(self.f_s.render(ts, True, DIM), (log_area.left + 6, ly))
             self.scr.blit(self.f_s.render(wl, True, col), (log_area.left + 64, ly))
             ly += 17
+
+        # Živý mini-radar vlevo dole (pohled z LiDARu v souřadnicích robota)
+        self.draw_mini_lidar(pygame.Rect(16, radar_top, PANEL_W - 32, radar_h), st)
+
+    def draw_mini_lidar(self, rect, st):
+        pygame.draw.rect(self.scr, (12, 16, 20), rect, border_radius=8)
+        pygame.draw.rect(self.scr, (60, 75, 90), rect, 1, border_radius=8)
+
+        lrange = float(st.get("lrange", 2200.0)) if st else 2200.0
+        lfov = int(st.get("lfov", 180)) if st else 180
+        loff = float(st.get("loff", 180.0)) if st else 180.0
+        fps = float(st.get("fps", 0.0)) if st else 0.0
+
+        hdr = self.f_s.render(
+            f"LiDAR naživo ({lrange/1000.0:.1f} m | FoV {lfov}° | off {loff:.0f}° | {fps:.1f} Hz)",
+            True, ACCENT
+        )
+        self.scr.blit(hdr, (rect.left + 10, rect.top + 6))
+
+        cx = rect.centerx
+        cy = rect.top + 28 + (rect.height - 34) // 2
+        max_r = min(rect.width - 30, rect.height - 44) // 2
+        scale = max_r / max(500.0, lrange)
+
+        # Kružnice vzdáleností
+        for dist_mm in (500, 1000, 1500, 2000, int(lrange)):
+            if dist_mm > lrange + 5:
+                continue
+            rpx = int(dist_mm * scale)
+            col = (55, 70, 80) if dist_mm < int(lrange) else (85, 110, 125)
+            pygame.draw.circle(self.scr, col, (cx, cy), rpx, 1)
+
+        # Zvýraznění FoV (předních 180° nebo celých 360°)
+        if lfov == 180:
+            pygame.draw.line(self.scr, (0, 130, 160), (cx - max_r, cy), (cx + max_r, cy), 1)
+            pygame.draw.arc(self.scr, ACCENT, (cx - max_r, cy - max_r, max_r * 2, max_r * 2), 0, math.pi, 2)
+        else:
+            pygame.draw.circle(self.scr, ACCENT, (cx, cy), max_r, 1)
+
+        # Osy robota (0° = dopředu nahoru)
+        pygame.draw.line(self.scr, (40, 50, 58), (cx, cy - max_r), (cx, cy + max_r), 1)
+        self.scr.blit(self.f_s.render("0°", True, DIM), (cx - 8, cy - max_r - 1))
+
+        if st:
+            # Surové body z LiDARu (pár x, y v mm)
+            raw = st.get("raw", [])
+            for i in range(0, len(raw) - 1, 2):
+                px = int(cx + raw[i] * scale)
+                py = int(cy - raw[i + 1] * scale)
+                if rect.collidepoint(px, py):
+                    self.scr.blit(self._dot_surf(), (px - 2, py - 2))
+
+            # Detekované stěny v souřadnicích robota
+            for w in st.get("lwalls", []):
+                a = (int(cx + w[0] * scale), int(cy - w[1] * scale))
+                b = (int(cx + w[2] * scale), int(cy - w[3] * scale))
+                pygame.draw.line(self.scr, WHITE, a, b, 3)
+
+            # Detekované svíčky v souřadnicích robota
+            for c in st.get("lcands", []):
+                px = int(cx + c[0] * scale)
+                py = int(cy - c[1] * scale)
+                pygame.draw.circle(self.scr, ORANGE, (px, py), 5)
+                pygame.draw.circle(self.scr, YELLOW, (px, py), 2)
+
+            if self.local_mode:
+                msg = self.f_s.render("Režim PC (bez připojeného LiDARu)", True, DIM)
+                self.scr.blit(msg, msg.get_rect(center=(cx, cy + max_r // 2)))
+
+        # Robot uprostřed mířící nahoru
+        pygame.draw.polygon(self.scr, YELLOW, [(cx, cy - 10), (cx - 6, cy + 7), (cx + 6, cy + 7)])
+        pygame.draw.circle(self.scr, ROBOT_C, (cx, cy), 4)
+
+    def _dot_surf(self):
+        if not hasattr(self, "_cached_dot"):
+            self._cached_dot = pygame.Surface((4, 4), pygame.SRCALPHA)
+            pygame.draw.circle(self._cached_dot, (0, 220, 255, 220), (2, 2), 2)
+        return self._cached_dot
 
     # ---------------- Události ----------------
     def press(self, b):

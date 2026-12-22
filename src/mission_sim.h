@@ -153,6 +153,30 @@ public:
         _lidarScans = scans;
     }
 
+    // Náhled surových bodů pro mini-radar vlevo dole v sim_viz.py (souřadnice robota)
+    void setRawPreview(const LidarPoint* pts, int count, float maxRangeMm, bool fovLimited, float angleOffsetDeg) {
+        _rawRangeMm = maxRangeMm;
+        _rawFovLimited = fovLimited;
+        _rawAngleOffset = angleOffsetDeg;
+        _rawPreviewCount = 0;
+
+        int validTotal = 0;
+        for (int i = 0; i < count; i++) if (pts[i].valid) validTotal++;
+        int step = (validTotal > 72) ? (validTotal + 71) / 72 : 1;
+        int seen = 0;
+        for (int i = 0; i < count && _rawPreviewCount < 72; i++) {
+            if (!pts[i].valid) continue;
+            if ((seen++ % step) != 0) continue;
+            _rawX[_rawPreviewCount] = (int16_t)lroundf(pts[i].x);
+            _rawY[_rawPreviewCount] = (int16_t)lroundf(pts[i].y);
+            _rawPreviewCount++;
+        }
+    }
+
+    bool isInField() const {
+        return hypotf(_pose.x - _start.x, _pose.y - _start.y) > 20.0f;
+    }
+
     // ---------- Příkazy z PC ----------
     bool handleLine(char* line) {
         if (strncmp(line, "SIM ", 4) != 0) return false;
@@ -257,6 +281,14 @@ private:
     int _liveCount = 0;
     float _lidarFps = 0.0f;
     uint32_t _lidarScans = 0;
+
+    // Náhled surových bodů pro mini-radar v sim_viz.py (souřadnice robota)
+    int16_t _rawX[72];
+    int16_t _rawY[72];
+    int     _rawPreviewCount = 0;
+    float   _rawRangeMm      = 2200.0f;
+    bool    _rawFovLimited   = true;
+    float   _rawAngleOffset  = 180.0f;
 
     int _target = -1;
     bool _hasVia = false;
@@ -803,8 +835,32 @@ private:
                 out.print(buf);
             }
         }
+        // Živý náhled z pohledu LiDARu (souřadnice robota) pro mini-radar vlevo dole
+        out.print(F("],\"raw\":["));
+        for (int i = 0; i < _rawPreviewCount; i++) {
+            snprintf(buf, sizeof(buf), "%s%d,%d", i ? "," : "", (int)_rawX[i], (int)_rawY[i]);
+            out.print(buf);
+        }
+        out.print(F("],\"lcands\":["));
+        for (int i = 0; i < _liveCount; i++) {
+            snprintf(buf, sizeof(buf), "%s[%.0f,%.0f,%d]", i ? "," : "",
+                     _live[i].candle_x, _live[i].candle_y, (int)_live[i].type);
+            out.print(buf);
+        }
+        out.print(F("],\"lwalls\":["));
+        bool firstWall = true;
+        for (int i = 0; i < _liveCount; i++) {
+            for (int w = 0; w < _live[i].wall_count; w++) {
+                snprintf(buf, sizeof(buf), "%s[%.0f,%.0f,%.0f,%.0f]", firstWall ? "" : ",",
+                         _live[i].walls[w].x1, _live[i].walls[w].y1,
+                         _live[i].walls[w].x2, _live[i].walls[w].y2);
+                out.print(buf);
+                firstWall = false;
+            }
+        }
         snprintf(buf, sizeof(buf),
-                 "],\"fps\":%.1f,\"scans\":%lu,\"field\":[%.0f,%.0f],\"real\":%d,\"scale\":%.2f,\"rbcx\":%d,\"rgyro\":%d,\"ryaw\":%.1f,\"rdist\":%.0f}",
+                 "],\"lrange\":%.0f,\"lfov\":%d,\"loff\":%.0f,\"fps\":%.1f,\"scans\":%lu,\"field\":[%.0f,%.0f],\"real\":%d,\"scale\":%.2f,\"rbcx\":%d,\"rgyro\":%d,\"ryaw\":%.1f,\"rdist\":%.0f}",
+                 _rawRangeMm, _rawFovLimited ? 180 : 360, _rawAngleOffset,
                  _lidarFps, (unsigned long)_lidarScans, FIELD_W_MM, FIELD_H_MM,
                  _realEnabled ? 1 : 0, _scale, _rbcxOk ? 1 : 0, _rbcxGyroOk ? 1 : 0, _rbcxYaw, _rbcxDist);
         out.println(buf);
