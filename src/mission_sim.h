@@ -35,11 +35,11 @@ constexpr float WALL_LEN_MM       = 300.0f;   // šířka soutěžní desky
 constexpr float WALL_OFFSET_MM    = 150.0f;   // vzdálenost svíčky od stěny
 constexpr float ROBOT_RADIUS_MM   = 110.0f;
 constexpr float START_EDGE_MM     = 150.0f;
-constexpr float CANDLE_CLEAR_MM   = 165.0f;   // min. odstup trasy od svíčky
-constexpr float WALL_CLEAR_MM     = 145.0f;   // min. odstup trasy od stěny
-constexpr float TURN_SPEED_PCT    = 20.0f;
-constexpr float DRIVE_SPEED_PCT   = 40.0f;
-constexpr float APPROACH_SPEED_PCT = 25.0f;
+constexpr float CANDLE_CLEAR_MM   = 240.0f;   // větší odstup trasy od ostatních svíček (24 cm)
+constexpr float WALL_CLEAR_MM     = 175.0f;   // bezpečnější odstup trasy od stěny
+constexpr float TURN_SPEED_PCT    = 25.0f;    // max povolená rychlost v turn_gyro()
+constexpr float DRIVE_SPEED_PCT   = 45.0f;    // svižný přejezd po poli
+constexpr float APPROACH_SPEED_PCT = 40.0f;   // svižný finální dojezd s LiDAR korekcí
 constexpr uint32_t EXTINGUISH_MS  = 2500;
 constexpr int   MAX_CANDLES       = 4;
 constexpr int   MAX_WALLS         = 8;
@@ -82,6 +82,7 @@ struct Action {
     float   angleDeg;
     float   distMm;
     float   speedPct;
+    bool    presnyDojezd;  // true = použít uzavřenou smyčku LiDARu 90°/1m -> 28 cm
 };
 
 // ---------- Geometrické pomocníky ----------
@@ -232,7 +233,13 @@ public:
     bool takeAction(Action& out) {
         if (_pendingAction.cmd == CMD_NIC) return false;
         out = _pendingAction;
-        _pendingAction = Action{};
+        _pendingAction = {CMD_NIC, 0.0f, 0.0f, 0.0f, false};
+        return true;
+    }
+
+    bool takeGyroReset() {
+        if (!_needsGyroReset) return false;
+        _needsGyroReset = false;
         return true;
     }
 
@@ -307,7 +314,8 @@ private:
     // Propojení s reálným robotem RBCX (výchozí: poloviční vzdálenosti 0.5x!)
     bool   _realEnabled = true;
     float  _scale       = 0.5f;
-    Action _pendingAction = {CMD_NIC, 0.0f, 0.0f, 0.0f};
+    Action _pendingAction = {CMD_NIC, 0.0f, 0.0f, 0.0f, false};
+    bool   _needsGyroReset = true;
     bool   _rbcxOk      = false;
     bool   _rbcxGyroOk  = false;
     float  _rbcxYaw     = 0.0f;
@@ -641,6 +649,7 @@ private:
         _hasVia = false;
         _stepNo = 0;
         _cmdId = 0;
+        _needsGyroReset = true;
         strcpy(_lastCmd, "-");
         for (int i = 0; i < _candleCount; i++) _candles[i].extinguished = false;
         _dirty = true;
@@ -784,7 +793,7 @@ private:
             float turn = angleDiff(bearingDeg(_pose.x, _pose.y, _viaX, _viaY), _pose.h);
             _pose.h = norm360(_pose.h + turn);
             snprintf(_lastCmd, sizeof(_lastCmd), "OTOC %+.1f°", turn);
-            _pendingAction = {CMD_OTOC_O, turn, 0.0f, TURN_SPEED_PCT};
+            _pendingAction = {CMD_OTOC_O, turn, 0.0f, TURN_SPEED_PCT, false};
             logf("[%d] OTOČENÍ k objízdnému bodu VIA o %+.1f° → úhel %.1f°.", _stepNo, turn, _pose.h);
             _state = State::DRIVE_TO_VIA;
             break;
@@ -794,7 +803,7 @@ private:
             _pose.x = _viaX; _pose.y = _viaY;
             _hasVia = false;
             snprintf(_lastCmd, sizeof(_lastCmd), "JED %.0f mm (real %.0f)", d, d * _scale);
-            _pendingAction = {CMD_JED_MM, 0.0f, d, DRIVE_SPEED_PCT};
+            _pendingAction = {CMD_JED_MM, 0.0f, d, DRIVE_SPEED_PCT, false};
             logf("[%d] OBJÍŽĎKA %.0f mm (reálně %.0f mm) na bod VIA.", _stepNo, d, d * _scale);
             _state = State::TURN_TO_WP;
             break;
@@ -805,7 +814,7 @@ private:
             float turn = angleDiff(bearingDeg(_pose.x, _pose.y, wx, wy), _pose.h);
             _pose.h = norm360(_pose.h + turn);
             snprintf(_lastCmd, sizeof(_lastCmd), "OTOC %+.1f°", turn);
-            _pendingAction = {CMD_OTOC_O, turn, 0.0f, TURN_SPEED_PCT};
+            _pendingAction = {CMD_OTOC_O, turn, 0.0f, TURN_SPEED_PCT, false};
             logf("[%d] OTOČENÍ na nájezdový bod šipky o %+.1f° → úhel %.1f°.", _stepNo, turn, _pose.h);
             _state = State::DRIVE_TO_WP;
             break;
@@ -816,7 +825,7 @@ private:
             float d = hypotf(wx - _pose.x, wy - _pose.y);
             _pose.x = wx; _pose.y = wy;
             snprintf(_lastCmd, sizeof(_lastCmd), "JED %.0f mm (real %.0f)", d, d * _scale);
-            _pendingAction = {CMD_JED_MM, 0.0f, d, DRIVE_SPEED_PCT};
+            _pendingAction = {CMD_JED_MM, 0.0f, d, DRIVE_SPEED_PCT, false};
             logf("[%d] JÍZDA %.0f mm (reálně %.0f mm) na šipku (38 cm).", _stepNo, d, d * _scale);
             _state = State::TURN_TO_CANDLE;
             break;
@@ -826,7 +835,7 @@ private:
             float turn = angleDiff(bearingDeg(_pose.x, _pose.y, c.x, c.y), _pose.h);
             _pose.h = norm360(_pose.h + turn);
             snprintf(_lastCmd, sizeof(_lastCmd), "OTOC %+.1f°", turn);
-            _pendingAction = {CMD_OTOC_O, turn, 0.0f, TURN_SPEED_PCT};
+            _pendingAction = {CMD_OTOC_O, turn, 0.0f, TURN_SPEED_PCT, false};
             logf("[%d] NATOČENÍ po šipce na svíčku #%d o %+.1f°.", _stepNo, c.id, turn);
             _state = State::APPROACH_CANDLE;
             break;
@@ -837,8 +846,8 @@ private:
             float d = hypotf(ex - _pose.x, ey - _pose.y);
             _pose.x = ex; _pose.y = ey;
             snprintf(_lastCmd, sizeof(_lastCmd), "JED %.0f mm (real %.0f)", d, d * _scale);
-            _pendingAction = {CMD_JED_MM, 0.0f, d, APPROACH_SPEED_PCT};
-            logf("[%d] DOJEZD %.0f mm (reálně %.0f mm) dovnitř kruhu (28 cm).", _stepNo, d, d * _scale);
+            _pendingAction = {CMD_JED_MM, 0.0f, d, APPROACH_SPEED_PCT, true};
+            logf("[%d] DOJEZD %.0f mm (reálně %.0f mm) dovnitř kruhu (28 cm, LiDAR).", _stepNo, d, d * _scale);
             _state = State::EXTINGUISH;
             break;
         }
@@ -846,7 +855,7 @@ private:
             WorldCandle& c = _candles[_target];
             c.extinguished = true;
             snprintf(_lastCmd, sizeof(_lastCmd), "HASIT");
-            _pendingAction = {CMD_HASIT, 0.0f, 0.0f, 0.0f};
+            _pendingAction = {CMD_HASIT, 0.0f, 0.0f, 0.0f, false};
             logf("[%d] HAŠENÍ svíčky #%d (RBCX kývání ±8°). Zhasnuto %d/%d.",
                  _stepNo, c.id, _candleCount - remaining(), _candleCount);
             _state = State::BACK_OFF;
@@ -857,7 +866,7 @@ private:
             _pose.x -= sinf(h) * BACKOFF_MM;
             _pose.y -= cosf(h) * BACKOFF_MM;
             snprintf(_lastCmd, sizeof(_lastCmd), "JED -%.0f mm (real -%.0f)", BACKOFF_MM, BACKOFF_MM * _scale);
-            _pendingAction = {CMD_JED_MM, 0.0f, -BACKOFF_MM, DRIVE_SPEED_PCT};
+            _pendingAction = {CMD_JED_MM, 0.0f, -BACKOFF_MM, DRIVE_SPEED_PCT, false};
             _target = -1;
             _hasVia = false;
             if (remaining() > 0) {

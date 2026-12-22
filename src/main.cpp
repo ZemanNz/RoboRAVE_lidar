@@ -5,6 +5,7 @@
 #include "detector.h"
 #include "comm_protocol.h"
 #include "mission_sim.h"
+#include "candle_approach.h"
 #include "robot_uart_protocol.h"
 
 // ============================================================================
@@ -32,7 +33,7 @@ FilterConfig config = {
     .min_intensity      = 15,
     .fov_limited        = true,     // na startu jen předních 180° (v poli automaticky 360°)
     .fov_angle_deg      = 180.0f,
-    .angle_offset_deg   = 180.0f,   // LiDAR je fyzicky otočený o 180° oproti předku
+    .angle_offset_deg   = 183.0f,   // fyzické otočení LiDARu (změřeno v test_svicka_1m)
     .blind_spot_enabled = false,
     .blind_min_deg      = 170.0f,
     .blind_max_deg      = 190.0f
@@ -138,10 +139,109 @@ static void spustTest() {
     Serial.println("# [TEST] HOTOVO!");
 }
 
+static bool cekejNaPauzu(uint32_t ms) {
+    uint32_t t0 = millis();
+    while (millis() - t0 < ms) {
+        lidar.update(config);
+        aktualizujStavRbcx();
+        if (Serial.available() > 0 && Serial.peek() == 'S') {
+            String line = Serial.readStringUntil('\n');
+            line.trim();
+            if (line == "SIM STOP") {
+                posliDoRbcx(CMD_STOP);
+                sim.addLog("Nouzový STOP odeslán do RBCX!");
+                return false;
+            }
+        }
+        delay(2);
+    }
+    return true;
+}
+
+// Přesný uzavřený dojezd ke svíčce pomocí LiDARu (90° / 1 m -> 28 cm, převzato z test_svicka_1m)
+static void provedPresnyDojezdNaSvicku(const Sim::Action& a) {
+    char msg[140];
+    SvickaMereni akt = zmerSvickuStabilne(lidar, scanPoints, config, 3, true, 1500);
+
+    if (!akt.nalezena) {
+        // Fallback: pokud v kuželu není fyzická svíčka (např. demo v PC), použije původní výpočet
+        float realMm = a.distMm * sim.getScale();
+        sim.addLog("LiDAR nevidí svíčku v ±45°/1m – použit vypočtený dojezd.");
+        uint16_t id = posliDoRbcx(CMD_JED_MM, 0.0f, realMm, a.speedPct);
+        bool ok = cekejNaHotovo(id);
+        snprintf(msg, sizeof(msg), ok ? "REAL OK: ujeto %.0f mm (cíl %.0f mm)."
+                                      : "POZOR: dojezd přerušen (id=%u).",
+                 ok ? stav.ujetoMm : (float)id, realMm);
+        sim.addLog(msg);
+        return;
+    }
+
+    // 1. Až 2 rychlé korekce úhlu na místě, dokud nemíříme na svíčku (<= 2.5°)
+    for (int pokus = 1; pokus <= 2; pokus++) {
+        if (fabsf(akt.uhelDeg) <= 2.5f) break;
+        if (fabsf(akt.uhelDeg) > 48.0f) break;
+
+        uint16_t tid = posliDoRbcx(CMD_OTOC_O, akt.uhelDeg, 0.0f, Sim::TURN_SPEED_PCT);
+        if (!cekejNaHotovo(tid)) return;
+        if (!cekejNaPauzu(50)) return;
+
+        SvickaMereni mk = zmerSvickuStabilne(lidar, scanPoints, config, 3, true, 1500);
+        if (!mk.nalezena) {
+            sim.addLog("POZOR: Po dotočení LiDAR ztratil svíčku – dojíždím podle původní vzdálenosti.");
+            break;
+        }
+        snprintf(msg, sizeof(msg), "LiDAR ZÁMĚR #%d: otočeno %+.1f° → zbývá %+.1f° (%.0f mm).",
+                 pokus, akt.uhelDeg, mk.uhelDeg, mk.distStredMm);
+        sim.addLog(msg);
+        akt = mk;
+    }
+
+    // 2. Dojezd přesně na 280 mm od středu svíčky
+    float jizdaMm = akt.distStredMm - Sim::EXTINGUISH_DIST_MM;
+    if (fabsf(jizdaMm) >= 15.0f) {
+        uint16_t did = posliDoRbcx(CMD_JED_MM, 0.0f, jizdaMm, a.speedPct);
+        if (!cekejNaHotovo(did)) return;
+        if (!cekejNaPauzu(50)) return;
+    }
+
+    // 3. Rychlá kontrola po dojezdu + případné jemné srovnání úhlu
+    SvickaMereni mPo = zmerSvickuStabilne(lidar, scanPoints, config, 3, true, 1500);
+    if (mPo.nalezena && fabsf(mPo.uhelDeg) > 3.0f && fabsf(mPo.uhelDeg) <= 40.0f) {
+        uint16_t fid = posliDoRbcx(CMD_OTOC_O, mPo.uhelDeg, 0.0f, Sim::TURN_SPEED_PCT);
+        if (!cekejNaHotovo(fid)) return;
+        if (!cekejNaPauzu(50)) return;
+        SvickaMereni mFin = zmerSvickuStabilne(lidar, scanPoints, config, 2, true, 1000);
+        if (mFin.nalezena) mPo = mFin;
+    }
+
+    if (mPo.nalezena) {
+        snprintf(msg, sizeof(msg), "LiDAR DOJEZD OK: %.0f mm (cíl %.0f, %+.0f) | úhel %+.1f°.",
+                 mPo.distStredMm, Sim::EXTINGUISH_DIST_MM,
+                 mPo.distStredMm - Sim::EXTINGUISH_DIST_MM, mPo.uhelDeg);
+    } else {
+        snprintf(msg, sizeof(msg), "REAL OK: LiDAR dojezd %.0f mm dokončen.", jizdaMm);
+    }
+    sim.addLog(msg);
+}
+
 static void provedAkciNaRobotovi(const Sim::Action& a) {
     if (!sim.isRealEnabled()) return;
     if (!rbcxPripojeno()) {
         sim.addLog("POZOR: RBCX není připojeno – krok proveden jen virtuálně.");
+        return;
+    }
+
+    // Před prvním pohybem nové mise vynuluj gyroskop a krátce počkej
+    if (sim.takeGyroReset()) {
+        uint16_t zid = posliDoRbcx(CMD_NULUJ_UHEL, 0.0f);
+        if (cekejNaHotovo(zid, 1500)) {
+            sim.addLog("Gyroskop vynulován na 0.0° před startem mise.");
+            if (!cekejNaPauzu(100)) return;
+        }
+    }
+
+    if (a.presnyDojezd && a.cmd == CMD_JED_MM) {
+        provedPresnyDojezdNaSvicku(a);
         return;
     }
 
@@ -238,7 +338,7 @@ void setup() {
 
     lidar.init();
     sim.begin();
-    Serial.println(F("# [INIT] Kybernoid 27 sjednoceny firmware (range=2200 mm, offset=180°, start FoV=180°)"));
+    Serial.println(F("# [INIT] Kybernoid 27 sjednoceny firmware (range=2200 mm, offset=183°, start FoV=180°, LiDAR approach)"));
 }
 
 void loop() {
