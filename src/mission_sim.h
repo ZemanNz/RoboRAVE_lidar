@@ -29,7 +29,7 @@ namespace Sim {
 constexpr float FIELD_W_MM        = 2400.0f;
 constexpr float FIELD_H_MM        = 3500.0f;
 constexpr float WAYPOINT_DIST_MM  = 380.0f;   // začátek nájezdové šipky (okraj kruhu)
-constexpr float EXTINGUISH_DIST_MM = 200.0f;  // dojezd dovnitř kruhu k svíčce (20 cm)
+constexpr float EXTINGUISH_DIST_MM = 280.0f;  // bezpečný dojezd dovnitř kruhu (28 cm od středu svíčky)
 constexpr float BACKOFF_MM        = 200.0f;   // couvnutí po hašení (zpět na okraj kruhu)
 constexpr float WALL_LEN_MM       = 300.0f;   // šířka soutěžní desky
 constexpr float WALL_OFFSET_MM    = 150.0f;   // vzdálenost svíčky od stěny
@@ -457,9 +457,120 @@ private:
         else { loadDemoCandles(); resetMission(); logf("Režim MANUÁL: klikáním přidávej svíčky i stěny."); }
     }
 
+    // Najde nejlepší startovní hranu (kratší 2.4 m vs delší 3.5 m), pozici a úhel,
+    // aby se do hřiště vešly VŠECHNY svíčky, stěny i waypointy z LiDARu.
+    bool autoFitStartFromLive(float& outMinMargin, bool& outLongWall) {
+        if (_liveCount == 0) return false;
+
+        // Shromáždíme všechny body soustavy v souřadnicích robota
+        float px[32], py[32];
+        int pc = 0;
+        for (int i = 0; i < _liveCount; i++) {
+            const TargetDetail& t = _live[i];
+            if (pc < 32) { px[pc] = t.candle_x;   py[pc] = t.candle_y;   pc++; }
+            if (pc < 32) { px[pc] = t.waypoint_x; py[pc] = t.waypoint_y; pc++; }
+            for (int w = 0; w < t.wall_count; w++) {
+                if (pc < 32) { px[pc] = t.walls[w].x1; py[pc] = t.walls[w].y1; pc++; }
+                if (pc < 32) { px[pc] = t.walls[w].x2; py[pc] = t.walls[w].y2; pc++; }
+            }
+        }
+        if (pc == 0) return false;
+
+        const float MARGIN = 100.0f;
+        bool  found = false;
+        float bestScore = -1e9f;
+        Pose  bestPose = _start;
+        float bestMargin = -1e9f;
+        bool  bestLong = false;
+
+        // edge = 0: kratší spodní hrana (2.4 m, robot míří nahoru ~0°)
+        // edge = 1: delší levá hrana (3.5 m, robot míří doprava ~90°)
+        for (int edge = 0; edge < 2; edge++) {
+            float baseH = (edge == 0) ? 0.0f : 90.0f;
+            for (int dh = -50; dh <= 50; dh += 2) {
+                float h = norm360(baseH + (float)dh);
+                float hr = h * (float)M_PI / 180.0f;
+                float c = cosf(hr), s = sinf(hr);
+
+                float minX = 1e9f, maxX = -1e9f, minY = 1e9f, maxY = -1e9f;
+                for (int i = 0; i < pc; i++) {
+                    float wx = px[i] * c + py[i] * s;
+                    float wy = -px[i] * s + py[i] * c;
+                    if (wx < minX) minX = wx;
+                    if (wx > maxX) maxX = wx;
+                    if (wy < minY) minY = wy;
+                    if (wy > maxY) maxY = wy;
+                }
+
+                float sx, sy;
+                if (edge == 0) {
+                    // Spodní hrana (y = START_EDGE_MM), posouváme x tak, aby soustava byla uprostřed pole
+                    sy = START_EDGE_MM;
+                    float lo = START_EDGE_MM;
+                    float hi = FIELD_W_MM - START_EDGE_MM;
+                    // Rozsah sx, při kterém se vejde X s rezervou MARGIN
+                    float fitLo = MARGIN - minX;
+                    float fitHi = (FIELD_W_MM - MARGIN) - maxX;
+                    float targetX = 0.5f * (FIELD_W_MM - (minX + maxX));
+                    if (fitLo <= fitHi) {
+                        sx = constrain(targetX, fmaxf(lo, fitLo), fminf(hi, fitHi));
+                    } else {
+                        sx = constrain(targetX, lo, hi);
+                    }
+                } else {
+                    // Levá hrana (x = START_EDGE_MM), posouváme y tak, aby soustava byla uprostřed pole
+                    sx = START_EDGE_MM;
+                    float lo = START_EDGE_MM;
+                    float hi = FIELD_H_MM - START_EDGE_MM;
+                    float fitLo = MARGIN - minY;
+                    float fitHi = (FIELD_H_MM - MARGIN) - maxY;
+                    float targetY = 0.5f * (FIELD_H_MM - (minY + maxY));
+                    if (fitLo <= fitHi) {
+                        sy = constrain(targetY, fmaxf(lo, fitLo), fminf(hi, fitHi));
+                    } else {
+                        sy = constrain(targetY, lo, hi);
+                    }
+                }
+
+                float mLeft   = sx + minX;
+                float mRight  = FIELD_W_MM - (sx + maxX);
+                float mBottom = sy + minY;
+                float mTop    = FIELD_H_MM - (sy + maxY);
+                float minMargin = fminf(fminf(mLeft, mRight), fminf(mBottom, mTop));
+
+                // Preferuj řešení, které se celé vejde do pole (minMargin >= 0) s co menším natočením |dh|
+                float score = (minMargin >= 0.0f ? 5000.0f : 0.0f)
+                            + fminf(minMargin, 400.0f) * 2.0f
+                            - fabsf((float)dh) * 14.0f
+                            - (edge == 1 ? 30.0f : 0.0f); // mírná preference kratší hrany, když se obě vejdou stejně dobře
+
+                if (score > bestScore) {
+                    bestScore = score;
+                    bestPose = {sx, sy, h};
+                    bestMargin = minMargin;
+                    bestLong = (edge == 1);
+                    found = true;
+                }
+            }
+        }
+
+        if (found) {
+            _start = bestPose;
+            outMinMargin = bestMargin;
+            outLongWall = bestLong;
+        }
+        return found;
+    }
+
     void snapshot() {
         if (_mode != Mode::LIDAR) { logf("SNAPSHOT funguje jen v režimu LIDAR."); return; }
         if (_liveCount == 0) { logf("LiDAR zatím nevidí žádné potvrzené svíčky."); return; }
+
+        // Automaticky určí hranu (2.4 m vs 3.5 m), pozici a natočení tak, aby se vše vešlo do hřiště
+        float minMargin = 0.0f;
+        bool longWall = false;
+        autoFitStartFromLive(minMargin, longWall);
+
         _wallsFromLidar = true;
         _candleCount = 0;
         _wallCount = 0;
@@ -479,6 +590,9 @@ private:
             }
         }
         resetMission();
+        logf("AUTO-FIT: %s stěna, start (%.0f, %.0f) mm, úhel %.0f° (rezerva %.0f mm).",
+             longWall ? "delší (3.5 m)" : "kratší (2.4 m)",
+             _start.x, _start.y, _start.h, minMargin);
         logf("SNAPSHOT: převzato %d svíček a %d stěn z LiDARu.", _candleCount, _wallCount);
     }
 
@@ -724,7 +838,7 @@ private:
             _pose.x = ex; _pose.y = ey;
             snprintf(_lastCmd, sizeof(_lastCmd), "JED %.0f mm (real %.0f)", d, d * _scale);
             _pendingAction = {CMD_JED_MM, 0.0f, d, APPROACH_SPEED_PCT};
-            logf("[%d] DOJEZD %.0f mm (reálně %.0f mm) dovnitř kruhu (20 cm).", _stepNo, d, d * _scale);
+            logf("[%d] DOJEZD %.0f mm (reálně %.0f mm) dovnitř kruhu (28 cm).", _stepNo, d, d * _scale);
             _state = State::EXTINGUISH;
             break;
         }
@@ -786,7 +900,7 @@ private:
             case State::TURN_TO_WP:      return "Otočit k nájezdové šipce";
             case State::DRIVE_TO_WP:     return "Dojet na začátek šipky";
             case State::TURN_TO_CANDLE:  return "Natočit po šipce na svíčku";
-            case State::APPROACH_CANDLE: return "Dojet do kruhu (20 cm)";
+            case State::APPROACH_CANDLE: return "Dojet do kruhu (28 cm)";
             case State::EXTINGUISH:      return "Sfouknout svíčku (RBCX)";
             case State::BACK_OFF:        return "Couvnout ven o 20 cm";
             default:                     return "Mise hotová";

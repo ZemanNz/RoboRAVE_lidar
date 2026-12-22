@@ -50,7 +50,7 @@ STATE_CZ = {
     "DRIVE_TO_WP": "Natočen k nájezdové šipce",
     "TURN_TO_CANDLE": "Na začátku šipky (38 cm)",
     "APPROACH_CANDLE": "Míří po šipce na svíčku",
-    "EXTINGUISH": "V kruhu (20 cm) – hašení",
+    "EXTINGUISH": "V kruhu (28 cm) – hašení",
     "BACK_OFF": "Svíčka zhasnuta",
     "DONE": "MISE HOTOVÁ",
 }
@@ -77,7 +77,7 @@ class LocalMissionSim:
     FIELD_W_MM = 2400.0
     FIELD_H_MM = 3500.0
     WAYPOINT_DIST_MM = 380.0
-    EXTINGUISH_DIST_MM = 200.0
+    EXTINGUISH_DIST_MM = 280.0
     BACKOFF_MM = 200.0
     WALL_LEN_MM = 300.0
     WALL_OFFSET_MM = 150.0
@@ -98,7 +98,7 @@ class LocalMissionSim:
         "TURN_TO_WP": "Otočit k nájezdové šipce",
         "DRIVE_TO_WP": "Dojet na začátek šipky",
         "TURN_TO_CANDLE": "Natočit po šipce na svíčku",
-        "APPROACH_CANDLE": "Dojet do kruhu (20 cm)",
+        "APPROACH_CANDLE": "Dojet do kruhu (28 cm)",
         "EXTINGUISH": "Sfouknout svíčku (RBCX)",
         "BACK_OFF": "Couvnout ven o 20 cm",
         "DONE": "Mise hotová",
@@ -821,8 +821,8 @@ class SimViz:
             # Bod 20 cm (hašicí pozice uvnitř kruhu)
             dx, dy = wx - cx, wy - cy
             d = math.hypot(dx, dy)
-            ex = cx + (dx / d * 200.0 if d > 1 else 0.0)
-            ey = cy + (dy / d * 200.0 if d > 1 else -200.0)
+            ex = cx + (dx / d * 280.0 if d > 1 else 0.0)
+            ey = cy + (dy / d * 280.0 if d > 1 else -280.0)
             ep = self.w2s(ex, ey)
 
             zone = max(4, int(400 * self.s))
