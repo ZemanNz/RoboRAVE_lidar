@@ -85,14 +85,7 @@ inline void odesliStav(Stream& port, StavPacket& pkt) {
 
 // --- Příjem (neblokující) ---
 inline bool prectiPrikaz(Stream& port, PrikazPacket& out) {
-    while (port
-
-    if (!motionAbortFlag()) {
-        posledniId = p.id;
-        hotovo = true;
-    }
-}
-.available() > 0) {
+    while (port.available() > 0) {
         if (port.peek() != START_PRIKAZ) { port.read(); continue; }
         if (port.available() < (int)sizeof(PrikazPacket)) return false;
 
