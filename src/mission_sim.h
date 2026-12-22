@@ -195,6 +195,125 @@ public:
         }
     }
 
+    // Aktualizuje virtuální pozici podle SKUTEČNĚ ujeté dráhy a kalibrovaného gyra z RBCX
+    void applyRealMotion(uint8_t cmd, float realDistMm, float gyroDeg, bool gyroOk) {
+        if (gyroOk) {
+            _pose.h = norm360(_start.h + gyroDeg);
+        }
+        if (cmd == CMD_JED_MM && _scale > 0.05f) {
+            float worldMm = realDistMm / _scale;
+            float hr = _pose.h * (float)M_PI / 180.0f;
+            _pose.x = constrain(_poseBeforeAction.x + sinf(hr) * worldMm, 30.0f, FIELD_W_MM - 30.0f);
+            _pose.y = constrain(_poseBeforeAction.y + cosf(hr) * worldMm, 30.0f, FIELD_H_MM - 30.0f);
+        }
+        _dirty = true;
+    }
+
+    void applyExtraBackoff(float realDistMm, float gyroDeg, bool gyroOk) {
+        if (gyroOk) {
+            _pose.h = norm360(_start.h + gyroDeg);
+        }
+        if (_scale > 0.05f) {
+            float worldMm = realDistMm / _scale;
+            float hr = _pose.h * (float)M_PI / 180.0f;
+            _pose.x = constrain(_pose.x + sinf(hr) * worldMm, 30.0f, FIELD_W_MM - 30.0f);
+            _pose.y = constrain(_pose.y + cosf(hr) * worldMm, 30.0f, FIELD_H_MM - 30.0f);
+        }
+        _dirty = true;
+    }
+
+    void triggerReplan(const char* reason) {
+        logf("%s", reason);
+        _state = State::READY;
+        _target = -1;
+        _hasVia = false;
+        strcpy(_lastCmd, "REPLAN (překážka)");
+        _dirty = true;
+    }
+
+    // Zkontroluje, zda aktualizovaná mapa neukázala stěnu v aktuální trase ke svíčce -> automatické přeplánování!
+    void recheckPlanAfterMapUpdate(int newlyAdded) {
+        if (_state == State::DONE && remaining() > 0) {
+            _state = State::READY;
+            _target = -1;
+            _hasVia = false;
+            logf("PŘEPLÁNOVÁNÍ: v mapě přibyla další nezhasnutá svíčka – pokračuji v misi!");
+            _dirty = true;
+            return;
+        }
+        if (_target < 0 || _target >= _candleCount) return;
+        const WorldCandle& tc = _candles[_target];
+
+        // 1. Jsme těsně před svíčkou (TURN_TO_CANDLE / APPROACH_CANDLE) — nestojí mezi námi nově zjištěná stěna?
+        if (_state == State::TURN_TO_CANDLE || _state == State::APPROACH_CANDLE) {
+            bool blockedByWall = false;
+            for (int w = 0; w < _wallCount; w++) {
+                if (segSegDist(_pose.x, _pose.y, tc.x, tc.y,
+                               _walls[w].x1, _walls[w].y1, _walls[w].x2, _walls[w].y2) < 115.0f) {
+                    blockedByWall = true;
+                    break;
+                }
+            }
+            bool wrongSide = false;
+            if (tc.fixedWp) {
+                float dWp = hypotf(_pose.x - tc.wpx, _pose.y - tc.wpy);
+                float fromCandDeg = bearingDeg(tc.x, tc.y, _pose.x, _pose.y);
+                if (dWp > 260.0f && fabsf(angleDiff(fromCandDeg, tc.wallDeg)) > 55.0f) {
+                    wrongSide = true;
+                }
+            }
+            if (blockedByWall || wrongSide) {
+                logf("PŘEPLÁNOVÁNÍ: u svíčky #%d zjištěna stěna v cestě – objedu ji z otevřené strany!", tc.id);
+                _state = State::READY;
+                _target = -1;
+                _hasVia = false;
+                _dirty = true;
+                return;
+            }
+        }
+
+        // 2. Chystáme se jet na nájezdovou šipku (TURN_TO_WP / DRIVE_TO_WP) — neblokuje trasu nová stěna/svíčka?
+        if (_state == State::TURN_TO_WP || _state == State::DRIVE_TO_WP) {
+            float wx, wy;
+            waypointFor(_target, wx, wy);
+            if (!segmentClear(_pose.x, _pose.y, wx, wy)) {
+                bool hv = false;
+                float vx = 0, vy = 0, dist = 0;
+                if (planPathToWaypoint(_target, wx, wy, hv, vx, vy, dist) && hv) {
+                    _hasVia = true;
+                    _viaX = vx;
+                    _viaY = vy;
+                    _state = State::TURN_TO_VIA;
+                    logf("PŘEPLÁNOVÁNÍ: v trase zjištěna překážka – přidán objízdný bod VIA (%.0f, %.0f)!", vx, vy);
+                } else {
+                    _state = State::READY;
+                    _target = -1;
+                    _hasVia = false;
+                    logf("PŘEPLÁNOVÁNÍ: přímá trasa blokována novou stěnou – vybírám bezpečnou trasu!");
+                }
+                _dirty = true;
+                return;
+            }
+            // Pokud se objevila nová výrazně bližší svíčka ještě před výjezdem
+            if (newlyAdded > 0 && _state == State::TURN_TO_WP) {
+                float curD = hypotf(wx - _pose.x, wy - _pose.y);
+                for (int i = 0; i < _candleCount; i++) {
+                    if (i == _target || _candles[i].extinguished) continue;
+                    float nwx, nwy;
+                    waypointFor(i, nwx, nwy);
+                    if (hypotf(nwx - _pose.x, nwy - _pose.y) + 300.0f < curD) {
+                        logf("PŘEPLÁNOVÁNÍ: objevena bližší svíčka #%d – měním pořadí!", _candles[i].id);
+                        _state = State::READY;
+                        _target = -1;
+                        _hasVia = false;
+                        _dirty = true;
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
     // Aktualizace pozice robota (z kotev) + zpřesnění stěn/svíček a přidání nově objevených cílů za jízdy
     void syncFromStaticMap(bool hasAnchorPose, float locX, float locY, float locDeg, int kMatched, float errMm) {
         if (_mode != Mode::LIDAR) return;
@@ -206,9 +325,10 @@ public:
 
             float dPos = hypotf(wx - _pose.x, wy - _pose.y);
             float dAng = fabsf(angleDiff(wh, _pose.h));
-            if (dPos <= 300.0f && dAng <= 35.0f && (dPos >= 15.0f || dAng >= 1.5f)) {
-                _pose.x = wx;
-                _pose.y = wy;
+            // Díky kontrole gyrem můžeme bezpečně opravit i větší kumulovanou chybu (až 650 mm)
+            if (dPos <= 650.0f && dAng <= 28.0f && (dPos >= 15.0f || dAng >= 1.5f)) {
+                _pose.x = constrain(wx, 30.0f, FIELD_W_MM - 30.0f);
+                _pose.y = constrain(wy, 30.0f, FIELD_H_MM - 30.0f);
                 _pose.h = wh;
                 logf("KOTVY (%d cíle, chyba %.0f mm): pozice opravena o %.0f mm / %.1f°.",
                      kMatched, errMm, dPos, dAng);
@@ -218,6 +338,7 @@ public:
 
         // 1. Zpřesnění existujících nezhasnutých svíček (včetně stěn a nájezdového bodu)
         // 2. Automatické přidání nově objevených svíček z GlobalFieldMap (max 4, uvnitř pole)
+        int newlyAdded = 0;
         for (int s = 0; s < _staticCount; s++) {
             const TargetDetail& st = _staticMapTargets[s];
             float cx, cy, wpx, wpy;
@@ -225,7 +346,7 @@ public:
             robotToWorld(_start, st.waypoint_x, st.waypoint_y, wpx, wpy);
 
             int matchIdx = -1;
-            float bestD = 260.0f;
+            float bestD = 280.0f;
             for (int c = 0; c < _candleCount; c++) {
                 float d = hypotf(_candles[c].x - cx, _candles[c].y - cy);
                 if (d < bestD) { bestD = d; matchIdx = c; }
@@ -235,6 +356,7 @@ public:
                 WorldCandle& wc = _candles[matchIdx];
                 if (wc.extinguished) continue;
                 bool typeChanged = (wc.type != (int)st.type);
+                float wpShift = wc.fixedWp ? hypotf(wc.wpx - wpx, wc.wpy - wpy) : 0.0f;
                 wc.x = cx;
                 wc.y = cy;
                 wc.type = st.type;
@@ -247,8 +369,8 @@ public:
                     wc.fixedWp = false;
                 }
                 replaceWallsForCandle(wc.id, st);
-                if (typeChanged) {
-                    logf("MAPA AKTUALIZOVÁNA: svíčka #%d zpřesněna na %s (%d stěn).",
+                if (typeChanged || wpShift > 120.0f) {
+                    logf("MAPA AKTUALIZOVÁNA: svíčka #%d -> %s (%d stěn).",
                          wc.id, typeName(wc.type), st.wall_count);
                 }
                 _dirty = true;
@@ -267,12 +389,16 @@ public:
                     float wdeg = bearingDeg(cx, cy, wpx, wpy);
                     addCandleRaw(cx, cy, st.type, wdeg, st.type != TARGET_SOLO, wpx, wpy);
                     replaceWallsForCandle(_candles[_candleCount - 1].id, st);
+                    newlyAdded++;
                     logf("NOVÁ SVÍČKA #%d (%s) objevena za jízdy na (%.0f, %.0f) mm!",
                          _candles[_candleCount - 1].id, typeName(st.type), cx, cy);
                     _dirty = true;
                 }
             }
         }
+
+        // Okamžitě zkontroluj, zda nová stěna/svíčka nevyžaduje změnu dalšího kroku!
+        recheckPlanAfterMapUpdate(newlyAdded);
     }
 
     // Vrátí aktuální odhadovanou pozici robota vůči startu (pro fallback, když kotvy nejsou zamčené)
@@ -511,6 +637,7 @@ private:
     Mode  _mode = Mode::MANUAL;
     State _state = State::READY;
     Pose  _pose {1200.0f, START_EDGE_MM, 0.0f};
+    Pose  _poseBeforeAction {1200.0f, START_EDGE_MM, 0.0f};
     Pose  _start {1200.0f, START_EDGE_MM, 0.0f};
 
     WorldCandle _candles[MAX_CANDLES];
@@ -713,8 +840,9 @@ private:
         _candleCount = 0;
         _wallCount = 0;
         _wallsFromLidar = (m == Mode::LIDAR);
+        if (m == Mode::LIDAR) _scale = 1.0f;  // Reálný LiDAR měří 1:1 v milimetrech (zapne i živé aktualizace mapy)
         resetMission();
-        if (m == Mode::LIDAR) logf("Režim LIDAR: umísti robota a stiskni SNAPSHOT.");
+        if (m == Mode::LIDAR) logf("Režim LIDAR (měřítko 1.0x): umísti robota a stiskni SNAPSHOT.");
         else { loadDemoCandles(); resetMission(); logf("Režim MANUÁL: klikáním přidávej svíčky i stěny."); }
     }
 
@@ -908,6 +1036,7 @@ private:
 
     void resetMission() {
         _pose = _start;
+        _poseBeforeAction = _start;
         _state = State::READY;
         _target = -1;
         _hasVia = false;
@@ -975,22 +1104,24 @@ private:
         };
 
         const WorldCandle& tc = _candles[targetIdx];
-        const float radii[2] = {450.0f, 600.0f};
-        for (int r = 0; r < 2; r++) {
-            for (int deg = 0; deg < 360; deg += 30) {
+        const float radii[4] = {450.0f, 600.0f, 750.0f, 900.0f};
+        for (int r = 0; r < 4; r++) {
+            for (int deg = 0; deg < 360; deg += 15) {
                 float a = deg * (float)M_PI / 180.0f;
                 tryCand(tc.x + sinf(a) * radii[r], tc.y + cosf(a) * radii[r]);
             }
         }
-        // Kolmice kolem překážejících svíček
+        // Kolmice kolem překážejících svíček a jejich stěn
         float dx = wx - _pose.x, dy = wy - _pose.y;
         float dl = hypotf(dx, dy);
         if (dl > 1.0f) {
             float nx = -dy / dl, ny = dx / dl;
             for (int j = 0; j < _candleCount; j++) {
                 if (j == targetIdx) continue;
-                tryCand(_candles[j].x + nx * 380.0f, _candles[j].y + ny * 380.0f);
-                tryCand(_candles[j].x - nx * 380.0f, _candles[j].y - ny * 380.0f);
+                tryCand(_candles[j].x + nx * 420.0f, _candles[j].y + ny * 420.0f);
+                tryCand(_candles[j].x - nx * 420.0f, _candles[j].y - ny * 420.0f);
+                tryCand(_candles[j].x + nx * 620.0f, _candles[j].y + ny * 620.0f);
+                tryCand(_candles[j].x - nx * 620.0f, _candles[j].y - ny * 620.0f);
             }
         }
 
@@ -1011,6 +1142,7 @@ private:
 
     // ---------- Jeden krok mise ----------
     void step() {
+        _poseBeforeAction = _pose;
         _stepNo++;
         switch (_state) {
         case State::READY: {

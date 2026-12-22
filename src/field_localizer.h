@@ -122,7 +122,50 @@ public:
         return true;
     }
 
-    bool estimatePose(const BoundingBox* curBoxes, int n) {
+    bool lockFromTargets(const TargetDetail* targets, int n) {
+        BoundingBox boxes[MAX_REFS];
+        int cnt = 0;
+        for (int i = 0; i < n && cnt < MAX_REFS; i++) {
+            BoundingBox b = targets[i].box;
+            // Střed kotvy ukotvíme přímo na potvrzenou pozici v souřadnicích startu
+            b.cx = targets[i].candle_x;
+            b.cy = targets[i].candle_y;
+            if (b.span_mm < 10.0f) {
+                b.width = (targets[i].type == TARGET_SOLO) ? 60.0f : 300.0f;
+                b.height = (targets[i].type == TARGET_CORNER) ? 300.0f : 80.0f;
+                b.span_mm = hypotf(b.width, b.height);
+            }
+            b.is_solo_candle = (targets[i].type == TARGET_SOLO);
+            boxes[cnt++] = b;
+        }
+        return lockMap(boxes, cnt);
+    }
+
+    // Doplní nově objevenou 100% potvrzenou svíčku jako další kotvu (původní startovní kotvy NIKDY nepřepisuje!)
+    bool tryAddConfirmedAnchor(const TargetDetail& worldTarget) {
+        if (!_locked || _refCount >= MAX_REFS) return false;
+        for (int i = 0; i < _refCount; i++) {
+            if (hypotf(worldTarget.candle_x - _refs[i].cx, worldTarget.candle_y - _refs[i].cy) < 480.0f) {
+                return false;
+            }
+        }
+        BoundingBox b = worldTarget.box;
+        b.cx = worldTarget.candle_x;
+        b.cy = worldTarget.candle_y;
+        if (b.span_mm < 10.0f) {
+            b.width = (worldTarget.type == TARGET_SOLO) ? 60.0f : 300.0f;
+            b.height = (worldTarget.type == TARGET_CORNER) ? 300.0f : 80.0f;
+            b.span_mm = hypotf(b.width, b.height);
+        }
+        b.is_solo_candle = (worldTarget.type == TARGET_SOLO);
+        _refs[_refCount] = b;
+        _refSizes[_refCount] = classifyBoxSize(b);
+        _refCount++;
+        return true;
+    }
+
+    bool estimatePose(const BoundingBox* curBoxes, int n,
+                      bool hasGyroPrior = false, float gyroRelDeg = 0.0f) {
         if (!_locked || _refCount < 2 || n < 2) return false;
         if (n > MAX_REFS) n = MAX_REFS;
 
@@ -150,6 +193,7 @@ public:
                 // Procházíme všechny k-tice (variace) kandidátů
                 bool used[4] = {false, false, false, false};
                 searchPerms(0, k, n, refComb, candPerm, used, curBoxes, candSizes,
+                            hasGyroPrior, gyroRelDeg,
                             foundBest, bestScore, bestTx, bestTy, bestTh, bestErr, bestInliers, bestK);
             }
             if (foundBest && bestK >= 3) break;
@@ -209,9 +253,7 @@ public:
             if (dFrame <= 10.0f && degFrame <= 1.5f) _stationaryFrames++;
             else _stationaryFrames = 0;
 
-            if (_hasMovedSinceLock && _stationaryFrames >= 14 && n >= 3 && _confidence >= 0.65f) {
-                relockMapFromField(curBoxes, n);
-            }
+            // Původní startovní kotvy se za jízdy nepřepisují (zabrání plovoucímu driftu etalonu!)
             return true;
         }
 
@@ -280,11 +322,13 @@ private:
     void searchPerms(int depth, int k, int nCands,
                      const int* refComb, int* candPerm, bool* used,
                      const BoundingBox* curBoxes, const BoxSizeClass* candSizes,
+                     bool hasGyroPrior, float gyroRelDeg,
                      bool& foundBest, float& bestScore,
                      float& bestTx, float& bestTy, float& bestTh,
                      float& bestErr, int& bestInliers, int& bestK) const {
         if (depth == k) {
             evalCandidate(k, nCands, refComb, candPerm, curBoxes, candSizes,
+                          hasGyroPrior, gyroRelDeg,
                           foundBest, bestScore, bestTx, bestTy, bestTh, bestErr, bestInliers, bestK);
             return;
         }
@@ -298,6 +342,7 @@ private:
             used[c] = true;
             candPerm[depth] = c;
             searchPerms(depth + 1, k, nCands, refComb, candPerm, used, curBoxes, candSizes,
+                        hasGyroPrior, gyroRelDeg,
                         foundBest, bestScore, bestTx, bestTy, bestTh, bestErr, bestInliers, bestK);
             used[c] = false;
         }
@@ -306,6 +351,7 @@ private:
     void evalCandidate(int k, int nCands,
                        const int* refComb, const int* candPerm,
                        const BoundingBox* curBoxes, const BoxSizeClass* candSizes,
+                       bool hasGyroPrior, float gyroRelDeg,
                        bool& foundBest, float& bestScore,
                        float& bestTx, float& bestTy, float& bestTh,
                        float& bestErr, int& bestInliers, int& bestK) const {
@@ -363,8 +409,16 @@ private:
         float tx, ty, th;
         rigidTransform2D(sx, sy, dx, dy, k, tx, ty, th);
 
-        // 4. Ochrana pro k == 2 proti otočení o 180°
+        // 3b. Kontrola souladu s kalibrovaným gyroskopem (vyloučí 180° přetočení i u 2 kotev!)
         float penalty = 0.0f;
+        if (hasGyroPrior) {
+            float degCur = flWrapDeg360(th * 180.0f / (float)M_PI);
+            float gyroDiff = fabsf(flWrapDeg180(degCur - gyroRelDeg));
+            if (gyroDiff > 24.0f) return;
+            penalty += gyroDiff * 15.0f;
+        }
+
+        // 4. Ochrana pro k == 2 proti otočení o 180°
         if (k == 2) {
             if (tx < -1800.0f || tx > 1800.0f || ty < -400.0f || ty > 3800.0f) {
                 penalty += 4000.0f;

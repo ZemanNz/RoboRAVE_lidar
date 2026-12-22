@@ -23,6 +23,8 @@ struct SvickaMereni {
     float distPovrchMm; // vzdálenost k přední odrazové ploše (mm)
     float sirkaMm;
     int   pocetBodu;
+    bool  blokovanoStenou; // true = v jízdním koridoru před svíčkou stojí stěna!
+    float stenaVzdalMm;    // vzdálenost nejbližší stěny v koridoru (mm)
 };
 
 struct _ConeSortPoint {
@@ -70,7 +72,7 @@ inline SvickaMereni najdiSvickuVKuzelu(const LidarPoint* pts, int count,
         cone[coneCount++] = {rel, pts[i].x, pts[i].y};
     }
 
-    SvickaMereni best = {false, 0, 0, 0, 0, 0, 0, 0};
+    SvickaMereni best = {false, 0, 0, 0, 0, 0, 0, 0, false, 9999.0f};
     if (coneCount < 2) return best;
 
     // Seřadit podle úhlu (-45° -> +45°), aby se svíčka na 0°/360° nerozdělila
@@ -86,8 +88,9 @@ inline SvickaMereni najdiSvickuVKuzelu(const LidarPoint* pts, int count,
 
     const float MAX_SOUSED_MM = 55.0f;
     const float MIN_SIRKA_MM  = 10.0f;
-    const float MAX_SIRKA_MM  = 110.0f;
-    const float POSUN_STRED   = 20.0f; // 0.8 * poloměr Ø 50 mm svíčky
+    const float MAX_SIRKA_MM  = 85.0f;  // zpřísněno ze 110 na 85 mm, aby si nepletl 30cm stěnu se svíčkou!
+    const float POSUN_STRED   = 20.0f;  // 0.8 * poloměr Ø 50 mm svíčky
+    float minWallCorridorY    = 9999.0f;
 
     int start = 0;
     for (int i = 1; i <= coneCount; i++) {
@@ -101,10 +104,18 @@ inline SvickaMereni najdiSvickuVKuzelu(const LidarPoint* pts, int count,
         if (!navazuje) {
             int end = i - 1;
             int n = end - start + 1;
-            if (n >= 2 && n <= 40) {
+            if (n >= 2) {
                 float sirka = hypotf(cone[end].x - cone[start].x,
                                      cone[end].y - cone[start].y);
-                if (sirka >= MIN_SIRKA_MM && sirka <= MAX_SIRKA_MM) {
+
+                // Široký shluk (> 90 mm, >= 4 body) je STĚNA — hlídej, zda neleží v jízdním koridoru |x| <= 150 mm!
+                if (sirka > 90.0f && n >= 4) {
+                    for (int k = start; k <= end; k++) {
+                        if (fabsf(cone[k].x) <= 150.0f && cone[k].y > 130.0f && cone[k].y < minWallCorridorY) {
+                            minWallCorridorY = cone[k].y;
+                        }
+                    }
+                } else if (n <= 40 && sirka >= MIN_SIRKA_MM && sirka <= MAX_SIRKA_MM) {
                     float sx = 0.0f, sy = 0.0f;
                     for (int k = start; k <= end; k++) {
                         sx += cone[k].x;
@@ -137,6 +148,14 @@ inline SvickaMereni najdiSvickuVKuzelu(const LidarPoint* pts, int count,
                 }
             }
             start = i;
+        }
+    }
+
+    best.stenaVzdalMm = minWallCorridorY;
+    // Pokud je v koridoru stěna a buď žádnou svíčku nevidíme, nebo stěna stojí PŘED/VEDLE svíčky -> blokováno!
+    if (minWallCorridorY < 900.0f) {
+        if (!best.nalezena || minWallCorridorY < best.y + 35.0f) {
+            best.blokovanoStenou = true;
         }
     }
 
@@ -174,6 +193,8 @@ inline SvickaMereni zmerSvickuStabilne(D200Driver& lidar,
     float vX[7], vY[7], vDist[7], vSurf[7], vAng[7], vW[7];
     int   vPts[7];
     int   cnt = 0;
+    int   wallBlockedVotes = 0;
+    float minWallY = 9999.0f;
     uint32_t t0 = millis();
 
     while (cnt < cilSkenu && millis() - t0 < timeoutMs) {
@@ -183,6 +204,10 @@ inline SvickaMereni zmerSvickuStabilne(D200Driver& lidar,
             int valid = 0;
             FilterPipeline::apply(scanBuf, raw, coneCfg, valid);
             SvickaMereni v = najdiSvickuVKuzelu(scanBuf, raw, coneCfg.min_range_mm, coneCfg.max_range_mm, coneCfg.fov_angle_deg);
+            if (v.blokovanoStenou) {
+                wallBlockedVotes++;
+                if (v.stenaVzdalMm < minWallY) minWallY = v.stenaVzdalMm;
+            }
             if (v.nalezena) {
                 vX[cnt]    = v.x;
                 vY[cnt]    = v.y;
@@ -197,7 +222,7 @@ inline SvickaMereni zmerSvickuStabilne(D200Driver& lidar,
         delay(2);
     }
 
-    SvickaMereni out = {false, 0, 0, 0, 0, 0, 0, 0};
+    SvickaMereni out = {false, 0, 0, 0, 0, 0, 0, 0, wallBlockedVotes >= 2, minWallY};
     if (cnt < 2) return out;
 
     float medAng  = _medianArr(vAng, cnt);
@@ -232,4 +257,39 @@ inline SvickaMereni zmerSvickuStabilne(D200Driver& lidar,
         out.pocetBodu    = (int)lroundf(sp / inliers);
     }
     return out;
+}
+
+// ============================================================================
+//  Rychlý antikolizní LiDAR nárazník ("Bacha, nebouráš!") za jízdy
+//  Kontroluje obdélníkový koridor před (nebo za) robotem o šířce ±halfWidthMm.
+//  Vyžaduje min. 3 platné body s dostatečnou intenzitou, aby nereagoval na 1 šum.
+// ============================================================================
+inline bool jePrekazkaPredRobotem(const LidarPoint* pts, int count,
+                                  float stopDistMm,
+                                  float halfWidthMm = 145.0f,
+                                  float* outMinY = nullptr) {
+    int hits = 0;
+    float minY = 9999.0f;
+    for (int i = 0; i < count; i++) {
+        if (pts[i].dist_mm < 130.0f || pts[i].intensity < 15) continue;
+        if (pts[i].y >= 130.0f && pts[i].y <= stopDistMm && fabsf(pts[i].x) <= halfWidthMm) {
+            hits++;
+            if (pts[i].y < minY) minY = pts[i].y;
+        }
+    }
+    if (outMinY) *outMinY = minY;
+    return hits >= 3;
+}
+
+inline bool jePrekazkaZaRobotem(const LidarPoint* pts, int count,
+                                float stopDistMm = 210.0f,
+                                float halfWidthMm = 145.0f) {
+    int hits = 0;
+    for (int i = 0; i < count; i++) {
+        if (pts[i].dist_mm < 130.0f || pts[i].intensity < 15) continue;
+        if (pts[i].y <= -130.0f && pts[i].y >= -stopDistMm && fabsf(pts[i].x) <= halfWidthMm) {
+            hits++;
+        }
+    }
+    return hits >= 3;
 }
