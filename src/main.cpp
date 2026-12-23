@@ -39,6 +39,13 @@ static uint16_t       udpPeerPort   = 0;
 static uint32_t       lastUdpTxMs   = 0;
 static SimWifiPacket  udpTxPkt;
 
+// Plný nefiltrovaný 360° UDP stream pro field_viz.py (aktivuje se příkazem "RAW PING")
+static IPAddress          rawUdpIp;
+static uint16_t           rawUdpPort    = 0;
+static uint32_t           lastRawPingMs = 0;
+static uint16_t           rawScanSeq    = 0;
+static RawScanChunkPacket rawChunkPkt;
+
 // Rychlý RAM buffer pro Wi-Fi / Serial: místo 100–1800 malých TCP paketů za snímek
 // složí celý JSON v RAM a odešle ho JEDNÍM voláním write() (< 1.5 ms, nulové zasekávání!)
 class BufferedStream : public Stream {
@@ -755,6 +762,56 @@ static void obsluzPcStream(Stream& port, char* buf, int& idx) {
     }
 }
 
+static void odesliRawUdpSken(const LidarPoint* pts, int rawCount, float fps, float angleOffDeg) {
+    if (rawUdpPort == 0) return;
+    if (millis() - lastRawPingMs > 4000) {
+        rawUdpPort = 0;
+        return;
+    }
+    if (rawCount <= 0) return;
+
+    rawScanSeq++;
+    int chunks = (rawCount + RAW_CHUNK_MAX_PTS - 1) / RAW_CHUNK_MAX_PTS;
+    if (chunks > 4) chunks = 4;
+
+    float normOff = fmodf(angleOffDeg, 360.0f);
+    if (normOff < 0.0f) normOff += 360.0f;
+    uint16_t offCdeg = (uint16_t)(normOff * 100.0f + 0.5f);
+
+    for (int ci = 0; ci < chunks; ci++) {
+        int startIdx = ci * RAW_CHUNK_MAX_PTS;
+        int n = rawCount - startIdx;
+        if (n > RAW_CHUNK_MAX_PTS) n = RAW_CHUNK_MAX_PTS;
+
+        rawChunkPkt.magic        = RAW_WIFI_MAGIC;
+        rawChunkPkt.scanSeq      = rawScanSeq;
+        rawChunkPkt.chunkIdx     = (uint8_t)ci;
+        rawChunkPkt.chunkTotal   = (uint8_t)chunks;
+        rawChunkPkt.totalPts     = (uint16_t)rawCount;
+        rawChunkPkt.pointCount   = (uint16_t)n;
+        rawChunkPkt.angleOffCdeg = offCdeg;
+        rawChunkPkt.fps          = fps;
+
+        for (int j = 0; j < n; j++) {
+            const LidarPoint& p = pts[startIdx + j];
+            float ang = fmodf(p.angle_deg, 360.0f);
+            if (ang < 0.0f) ang += 360.0f;
+            uint32_t aCdeg = (uint32_t)(ang * 100.0f + 0.5f);
+            if (aCdeg >= 36000) aCdeg = 0;
+            uint32_t dMm = (p.dist_mm > 0.0f) ? (uint32_t)(p.dist_mm + 0.5f) : 0;
+            if (dMm > 65535) dMm = 65535;
+            rawChunkPkt.pts[j].angle_cdeg = (uint16_t)aCdeg;
+            rawChunkPkt.pts[j].dist_mm    = (uint16_t)dMm;
+            rawChunkPkt.pts[j].intensity  = p.intensity;
+        }
+
+        size_t pktSize = (size_t)offsetof(RawScanChunkPacket, pts) + (size_t)n * sizeof(RawLidarPt);
+        wifiUdp.beginPacket(rawUdpIp, rawUdpPort);
+        wifiUdp.write((const uint8_t*)&rawChunkPkt, pktSize);
+        wifiUdp.endPacket();
+    }
+}
+
 static void obsluzUdp() {
     int pktLen = wifiUdp.parsePacket();
     while (pktLen > 0) {
@@ -763,10 +820,23 @@ static void obsluzUdp() {
         if (n > 0) {
             buf[n] = '\0';
             while (n > 0 && (buf[n - 1] == '\r' || buf[n - 1] == '\n')) buf[--n] = '\0';
-            udpPeerIp = wifiUdp.remoteIP();
-            udpPeerPort = wifiUdp.remotePort();
-            zpracujRadekPc(buf);
-            odesliUdpStav(true);
+            if (strcmp(buf, "RAW PING") == 0) {
+                rawUdpIp = wifiUdp.remoteIP();
+                rawUdpPort = wifiUdp.remotePort();
+                lastRawPingMs = millis();
+            } else if (strncmp(buf, "RAW OFFSET ", 11) == 0) {
+                config.angle_offset_deg = (float)atof(buf + 11);
+                rawUdpIp = wifiUdp.remoteIP();
+                rawUdpPort = wifiUdp.remotePort();
+                lastRawPingMs = millis();
+            } else if (strcmp(buf, "RAW STOP") == 0) {
+                rawUdpPort = 0;
+            } else {
+                udpPeerIp = wifiUdp.remoteIP();
+                udpPeerPort = wifiUdp.remotePort();
+                zpracujRadekPc(buf);
+                odesliUdpStav(true);
+            }
         }
         pktLen = wifiUdp.parsePacket();
     }
@@ -810,6 +880,8 @@ void loop() {
     if (lidar.hasNewScan()) {
         uint32_t tStart = micros();
         int rawCount = lidar.getCompletedScan(scanPoints, MAX_LIDAR_POINTS);
+        // Pokud naslouchá field_viz.py, odešli plný nefiltrovaný 360° sken (vč. dist==0 mimo dosah)
+        odesliRawUdpSken(scanPoints, rawCount, lidar.getScanFps(), config.angle_offset_deg);
         int validCount = 0, boxCount = 0, staticCount = 0, targetCount = 0, routeCount = 0;
 
         float banLx[8], banLy[8];

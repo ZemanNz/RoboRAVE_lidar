@@ -107,4 +107,30 @@ struct SimWifiPacket {
     char     lastLog[96];
 };
 
+// ============================================================================
+//  Plný nefiltrovaný 360° RAW sken pro field_viz.py (detekce hřiště na plný dosah)
+//  - Posílá se přes stejný UDP port 3334 jako 2-3 pakety (< 2 ms za celý sken)
+//  - Zachovává i body s dist_mm == 0 (mimo dosah / bez odrazu)
+// ============================================================================
+#define RAW_WIFI_MAGIC      0x5257  // "RW"
+#define RAW_CHUNK_MAX_PTS   240     // 16 B hlavička + 240 * 5 B = 1216 B (< MTU)
+
+struct RawLidarPt {
+    uint16_t angle_cdeg;    // úhel v setinách stupně [0..35999]
+    uint16_t dist_mm;       // 0 = mimo dosah / bez odrazu, jinak mm
+    uint8_t  intensity;     // odrazivost 0..255
+};
+
+struct RawScanChunkPacket {
+    uint16_t   magic;        // 0x5257 ("RW")
+    uint16_t   scanSeq;      // pořadové číslo skenu
+    uint8_t    chunkIdx;     // 0 .. chunkTotal - 1
+    uint8_t    chunkTotal;   // celkem částí (1..4)
+    uint16_t   totalPts;     // celkový počet surových bodů ve skenu
+    uint16_t   pointCount;   // počet bodů v tomto paketu
+    uint16_t   angleOffCdeg; // angle_offset_deg * 100
+    float      fps;          // frekvence LiDARu (Hz)
+    RawLidarPt pts[RAW_CHUNK_MAX_PTS];
+};
+
 #pragma pack(pop)
