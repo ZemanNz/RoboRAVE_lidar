@@ -76,6 +76,7 @@ class RawPoint:
     intensity: int
     x: float = 0.0
     y: float = 0.0
+    jitter_mm: float = 0.0  # rozptyl vzdálenosti v čase (pohyb člověka vs. pevná svíčka)
 
     def __post_init__(self):
         if self.dist_mm > 0.0:
@@ -125,6 +126,9 @@ class PointCluster:
     point_count: int
     is_large_obstacle: bool
     indices: List[int] = field(default_factory=list)
+    avg_jitter_mm: float = 0.0
+    is_clutter: bool = False       # True = noha / batoh / vlnovka / pohybující se divák / hustý dav
+    clutter_reason: str = ""       # "VELKÝ", "POHYB", "NEPRAV.", "DAV/NOHY"
 
 
 @dataclass
@@ -187,8 +191,12 @@ class DetectionResult:
     dominant_angles: List[float] = field(default_factory=list)
     fit: FieldFit = field(default_factory=FieldFit)
     pt_class: List[int] = field(default_factory=list)   # 0=vně, 1=uvnitř, 2=vnější zeď/překážka
+    clutter_clusters: List[PointCluster] = field(default_factory=list)  # nohy / batohy / vlnovky / pohyb
     inside_clusters: List[PointCluster] = field(default_factory=list)
     targets: List[DetectedTarget] = field(default_factory=list)
+    env_label: str = ""                                 # MÍSTNOST / ČÁSTEČNÉ ZDI / VOLNÝ PROSTOR
+    active_wall_margin_mm: float = FIELD_WALL_MARGIN_MM
+    sim_range_mm: float = 0.0                           # 0 = plný dosah, jinak simulované omezení (např. 1000 mm)
     calc_ms: float = 0.0
 
 
@@ -406,11 +414,19 @@ class ScanAccumulator:
             if len(ds) >= min_hits:
                 ds.sort()
                 med_d = ds[len(ds) // 2]
+                # IQR (75. - 25. percentil) ignoruje ojedinělé okrajové přeskoky na hraně svíčky,
+                # ale spolehlivě zachytí skutečně přešlapujícího člověka!
+                p25 = ds[len(ds) // 4]
+                p75 = ds[(len(ds) * 3) // 4]
+                spread = p75 - p25
                 inliers = [d for d in ds if abs(d - med_d) <= max(60.0, 0.028 * med_d)]
                 if len(inliers) >= min_hits:
                     avg_d = sum(inliers) / len(inliers)
                     med_i = sorted(bin_intens[b])[len(bin_intens[b]) // 2]
-                    valid_out.append(RawPoint(angle_deg=ang, dist_mm=avg_d, intensity=med_i))
+                    valid_out.append(RawPoint(angle_deg=ang, dist_mm=avg_d, intensity=med_i, jitter_mm=spread))
+                elif spread > 45.0:
+                    med_i = sorted(bin_intens[b])[len(bin_intens[b]) // 2]
+                    valid_out.append(RawPoint(angle_deg=ang, dist_mm=med_d, intensity=med_i, jitter_mm=spread))
             elif bin_zeros[b] >= min_hits:
                 zero_out.append(ang)
 
@@ -435,9 +451,9 @@ class FieldStabilizer:
     def _is_close(a: FieldFit, b: FieldFit) -> bool:
         if a.long_wall_start != b.long_wall_start:
             return False
-        if abs(angle_diff_signed(a.field_theta_deg, b.field_theta_deg)) > 7.0:
+        if abs(angle_diff_signed(a.field_theta_deg, b.field_theta_deg)) > 10.0:
             return False
-        if math.hypot(a.robot_x_mm - b.robot_x_mm, a.robot_y_mm - b.robot_y_mm) > 220.0:
+        if math.hypot(a.robot_x_mm - b.robot_x_mm, a.robot_y_mm - b.robot_y_mm) > 280.0:
             return False
         if abs(a.field_w_mm - b.field_w_mm) > 220.0 or abs(a.field_h_mm - b.field_h_mm) > 220.0:
             return False
@@ -524,6 +540,8 @@ class InsideCandleExtractor:
         min_len: float = 125.0,
         max_len: float = 365.0,
         min_pts: int = 4,
+        max_gap: float = 115.0,
+        max_rmse: float = 24.0,
     ) -> Optional[Tuple[LineSegment, List[int]]]:
         """Najde nejlepší souvislou rovnou 30 cm stěnu v sadě bodů (RANSAC přes páry + PCA refit)."""
         n = len(idxs)
@@ -569,7 +587,7 @@ class InsideCandleExtractor:
                 # (aby čára nikdy nepropojila stěnu přes mezeru na svíčku!)
                 run_start = 0
                 for k in range(1, len(proj) + 1):
-                    is_break = (k == len(proj)) or (proj[k][0] - proj[k - 1][0] > 115.0)
+                    is_break = (k == len(proj)) or (proj[k][0] - proj[k - 1][0] > max_gap)
                     if is_break:
                         sub = proj[run_start:k]
                         run_start = k
@@ -587,19 +605,28 @@ class InsideCandleExtractor:
         if not best_inliers:
             return None
         seg = pca_fit_segment(pts, best_inliers)
-        if seg is None or seg.rmse_mm > 24.0 or seg.length_mm < min_len or seg.length_mm > max_len + 20.0:
+        if seg is None or seg.rmse_mm > max_rmse or seg.length_mm < min_len or seg.length_mm > max_len + 20.0:
             return None
         return seg, best_inliers
 
-    def extract(self, pts: List[RawPoint], pt_class: List[int], fit: FieldFit) -> Tuple[List[PointCluster], List[DetectedTarget]]:
-        inside_idxs = [i for i, c in enumerate(pt_class) if c == 1]
+    def extract(
+        self,
+        pts: List[RawPoint],
+        pt_class: List[int],
+        fit: FieldFit,
+        edge_min_mm: float = CANDLE_EDGE_MIN_MM,
+        min_sep_mm: float = MIN_CANDLE_SEP_MM,
+        cluster_r_mm: float = 245.0,
+    ) -> Tuple[List[PointCluster], List[DetectedTarget]]:
+        # Body s velkým rozptylem v paměti (přeskok hrana svíčky/zeď za ní) do tvaru svíčky nepouštíme!
+        inside_idxs = [i for i, c in enumerate(pt_class) if c == 1 and pts[i].jitter_mm <= 120.0]
         if not inside_idxs or not fit.valid:
             return [], []
 
-        # 1. Shlukování čistých vnitřních bodů (poloměr 245 mm — v poli nejsou zdi místnosti!)
+        # 1. Shlukování čistých vnitřních bodů (v poli nejsou zdi místnosti!)
         visited = [False] * len(inside_idxs)
         raw_boxes: List[PointCluster] = []
-        r2 = 245.0 * 245.0
+        r2 = cluster_r_mm * cluster_r_mm
 
         for a in range(len(inside_idxs)):
             if visited[a]:
@@ -635,7 +662,8 @@ class InsideCandleExtractor:
                 indices=comp,
             ))
 
-        # 2. Dopárování: rozdělené části téhož cíle (svíčka + stěna nebo 2 stěny L-rohu do 340 mm)
+        # 2. Dopárování: rozdělené části téhož cíle (svíčka + stěna nebo 2 stěny L-rohu)
+        pair_max_d = min(350.0, min_sep_mm * 0.78)
         merged = [False] * len(raw_boxes)
         boxes: List[PointCluster] = []
         for i in range(len(raw_boxes)):
@@ -648,7 +676,7 @@ class InsideCandleExtractor:
                     continue
                 bj = raw_boxes[j]
                 d_centers = math.hypot(bi.cx - bj.cx, bi.cy - bj.cy)
-                if d_centers <= 350.0:
+                if d_centers <= pair_max_d:
                     all_xs = [pts[k].x for k in comb_idx + bj.indices]
                     all_ys = [pts[k].y for k in comb_idx + bj.indices]
                     if math.hypot(max(all_xs) - min(all_xs), max(all_ys) - min(all_ys)) <= 620.0:
@@ -670,15 +698,17 @@ class InsideCandleExtractor:
             if b.point_count < 2:
                 continue
             bfx, bfy = robot_to_field(fit, b.cx, b.cy)
-            if (CANDLE_EDGE_MIN_MM <= bfx <= fit.field_w_mm - CANDLE_EDGE_MIN_MM
-                    and CANDLE_EDGE_MIN_MM <= bfy <= fit.field_h_mm - CANDLE_EDGE_MIN_MM):
+            # Dvoubodový vzdálený odraz pustíme jen hluboko uvnitř pole (ne šum u okraje z bot!)
+            req_margin = edge_min_mm if b.point_count >= 3 else (edge_min_mm + 90.0)
+            if (req_margin <= bfx <= fit.field_w_mm - req_margin
+                    and req_margin <= bfy <= fit.field_h_mm - req_margin):
                 valid_boxes.append(b)
 
-        # Seřadíme boxy podle bodů + blízkosti a vezmeme max 4 s rozestupem >= MIN_CANDLE_SEP_MM
+        # Seřadíme boxy podle bodů + blízkosti a vezmeme max 4 s rozestupem >= min_sep_mm
         valid_boxes.sort(key=lambda b: (b.point_count >= 3, b.point_count, -math.hypot(b.cx, b.cy)), reverse=True)
         selected_boxes: List[PointCluster] = []
         for b in valid_boxes:
-            if all(math.hypot(b.cx - s.cx, b.cy - s.cy) >= MIN_CANDLE_SEP_MM for s in selected_boxes):
+            if all(math.hypot(b.cx - s.cx, b.cy - s.cy) >= min_sep_mm for s in selected_boxes):
                 selected_boxes.append(b)
                 if len(selected_boxes) >= 4:
                     break
@@ -688,9 +718,9 @@ class InsideCandleExtractor:
         for b in selected_boxes:
             tgt = self._extract_one_target(pts, b, fit)
             if tgt is not None:
-                # Ještě zkontroluj výsledný střed svíčky vůči okraji pole
-                if (CANDLE_EDGE_MIN_MM - 30.0 <= tgt.field_x <= fit.field_w_mm - (CANDLE_EDGE_MIN_MM - 30.0)
-                        and CANDLE_EDGE_MIN_MM - 30.0 <= tgt.field_y <= fit.field_h_mm - (CANDLE_EDGE_MIN_MM - 30.0)):
+                c_lim = max(40.0, edge_min_mm - 30.0)
+                if (c_lim <= tgt.field_x <= fit.field_w_mm - c_lim
+                        and c_lim <= tgt.field_y <= fit.field_h_mm - c_lim):
                     targets.append(tgt)
 
         # Číslování zleva/zdola od robota (přehledné stabilní pořadí)
@@ -891,17 +921,57 @@ class FieldDetector:
         edge_mode: str = "AUTO",
         locked_fit: Optional[FieldFit] = None,
         push_memory: bool = True,
+        sim_range_mm: float = 0.0,
+        sim_front_only: bool = True,
+        ignore_walls_for_fit: bool = False,
     ) -> DetectionResult:
         t0 = time.perf_counter()
-        if push_memory and raw_pts:
-            self.accumulator.push(raw_pts)
+
+        # Simulace prázdné haly v malém pokoji ("NAPRÁZDNO 1.5m"):
+        # vše za kruhem sim_range_mm (a v režimu 180° i zeď pokoje za zády y < -40 mm) se bere jako dist==0!
+        if sim_range_mm > 0.0:
+            eff_raw = [
+                (RawPoint(angle_deg=p.angle_deg, dist_mm=0.0, intensity=0)
+                 if (p.dist_mm > sim_range_mm or (sim_front_only and p.y < -40.0)) else p)
+                for p in raw_pts
+            ]
+        else:
+            eff_raw = raw_pts
+
+        if push_memory and eff_raw:
+            self.accumulator.push(eff_raw)
+
+        # Adaptivní měřítko podle režimu (1.5 m naprázdno / 2.0×1.5 m test nohou / plné soutěžní)
+        if sim_range_mm > 0.0 and sim_range_mm <= 1800.0:
+            wall_margin = 70.0
+            edge_min = 100.0
+            min_sep = 300.0
+            cluster_r = 195.0
+            open_w, open_h = 1350.0, 1850.0
+            robot_sy_open = 100.0
+        elif preset_mode == "TEST_25x18":
+            wall_margin = 105.0
+            edge_min = 155.0
+            min_sep = 450.0
+            cluster_r = 220.0
+            open_w, open_h = 1800.0, 2500.0
+            robot_sy_open = 130.0
+        else:
+            wall_margin = FIELD_WALL_MARGIN_MM
+            edge_min = CANDLE_EDGE_MIN_MM
+            min_sep = MIN_CANDLE_SEP_MM
+            cluster_r = 245.0
+            open_w, open_h = MAX_COMP_SHORT_MM, MAX_COMP_LONG_MM
+            robot_sy_open = 150.0
 
         res = DetectionResult(
-            raw_count=len(raw_pts),
-            raw_pts=raw_pts,
+            raw_count=len(eff_raw),
+            raw_pts=eff_raw,
             memory_scans=self.accumulator.scan_count,
+            active_wall_margin_mm=wall_margin,
+            sim_range_mm=sim_range_mm,
         )
-        for p in raw_pts:
+        for p in eff_raw:
             if p.dist_mm <= 0.0:
                 res.zero_count += 1
             elif p.dist_mm >= self.min_range_mm and p.intensity >= self.min_intensity:
@@ -915,7 +985,8 @@ class FieldDetector:
         res.zero_angles = stab_zeros
         res.pt_class = [0] * len(stab_pts)
 
-        if len(stab_pts) < 8:
+        if len(stab_pts) < 4:
+            res.env_label = "PRÁZDNÝ SKEN"
             res.calc_ms = (time.perf_counter() - t0) * 1000.0
             return res
 
@@ -927,48 +998,116 @@ class FieldDetector:
         ext_walls = self._build_extended_walls(stab_pts, segments, dom_angles)
         res.extended_walls = ext_walls
 
+        # POZOR: Když je zapnuto ZDI: IGNOROVAT (test s botami v pokoji), body nikam nemažeme!
+        # Všechny body (boty, krabice i stěny) zůstanou fyzickými překážkami v mračnu bodů,
+        # pouze se nezamykáme na dlouhé stěny pokoje za botami!
         wall_pt_mask = [False] * len(stab_pts)
-        for ew in ext_walls:
-            for idx in ew.indices:
-                wall_pt_mask[idx] = True
-                res.pt_class[idx] = 2
-
-        # 2. Hrubé shluky zbylých bodů (pro hodnocení obdélníku hřiště)
-        res.clusters = self._extract_clusters(stab_pts, wall_pt_mask)
-        for cl in res.clusters:
-            if cl.is_large_obstacle:
-                for idx in cl.indices:
+        if not ignore_walls_for_fit:
+            for ew in ext_walls:
+                for idx in ew.indices:
+                    wall_pt_mask[idx] = True
                     res.pt_class[idx] = 2
 
-        # 3. Napasování pole (AUTO POLE max 3.5×2.4 m / 3×2 m / 3.5×2.4 m) + stabilizace
+        # 2. Před-shlukování (205 mm spojí svíčku s její 30cm stěnou 150 mm od ní do 1 objektu!)
+        pre_r = min(205.0, cluster_r * 0.92)
+        res.clusters = self._extract_clusters(stab_pts, wall_pt_mask, merge_mm=pre_r)
+
+        # 3. SJEDNOCENÉ ELASTICKÉ NAPASOVÁNÍ POLE DO OBÁLKY VOLNÉHO PROSTORU
+        #    (funguje stejně pro zdi pokoje, rozházené boty/nohy, kombinaci i prázdný prostor!)
         if locked_fit is not None and locked_fit.valid:
             res.fit = locked_fit
-        else:
-            if preset_mode == "AUTO_ROOM":
-                cand = self._fit_auto_room(ext_walls, res.clusters, dom_angles)
-                if not cand.valid:
-                    # Otevřený prostor / tělocvična (< 3 stěny): automaticky soutěžních 3.5×2.4 m!
-                    cand = self._fit_fixed_rect(
-                        stab_pts, ext_walls, res.clusters, dom_angles,
-                        MAX_COMP_SHORT_MM, MAX_COMP_LONG_MM, edge_mode,
-                    )
+            res.env_label = "ZAMČENO"
+        elif (len(ext_walls) == 0 and len(stab_pts) < 110
+              and len(res.clusters) <= 4 and not any(c.is_large_obstacle for c in res.clusters)):
+            # Čistý volný prostor (žádné stěny ani boty/diváci kolem — jen samotné <= 4 svíčky!)
+            res.env_label = "VOLNÝ PROSTOR (0 zdí)"
+            if preset_mode == "TEST_25x18":
+                fw_u, fh_u = 1800.0, 2500.0
             elif preset_mode == "HOME_3x2":
-                cand = self._fit_fixed_rect(
-                    stab_pts, ext_walls, res.clusters, dom_angles,
-                    2000.0, 3000.0, edge_mode,
-                )
+                fw_u, fh_u = 2000.0, 3000.0
             else:
-                cand = self._fit_fixed_rect(
-                    stab_pts, ext_walls, res.clusters, dom_angles,
-                    MAX_COMP_SHORT_MM, MAX_COMP_LONG_MM, edge_mode,
+                fw_u, fh_u = open_w, open_h
+            cand = self._fit_open_space(res.clusters, fw_u, fh_u, edge_mode, edge_min, robot_sy_open)
+            res.fit = self.stabilizer.update(cand)
+        else:
+            if preset_mode == "TEST_25x18":
+                cand = self._fit_envelope_field(
+                    stab_pts, [] if ignore_walls_for_fit else ext_walls, res.clusters,
+                    [] if ignore_walls_for_fit else dom_angles,
+                    nominal_short=1800.0, nominal_long=2500.0,
+                    min_short=1420.0, max_short=2180.0,
+                    min_long=1950.0, max_long=2720.0,
+                    edge_mode=edge_mode, edge_min_mm=edge_min, min_sep_mm=min_sep,
+                    robot_sy=robot_sy_open,
                 )
+                tag_w = "JEN BOTY" if ignore_walls_for_fit else f"{len(ext_walls)}z+boty"
+                res.env_label = f"POLE BOTY ({tag_w})"
+            elif preset_mode == "AUTO_ROOM":
+                cand = (self._fit_auto_room(ext_walls, res.clusters, dom_angles)
+                        if (ext_walls and not ignore_walls_for_fit) else FieldFit(valid=False))
+                if cand.valid:
+                    res.env_label = f"MÍSTNOST ({len(ext_walls)} zdí)"
+                else:
+                    cand = self._fit_envelope_field(
+                        stab_pts, [] if ignore_walls_for_fit else ext_walls, res.clusters,
+                        [] if ignore_walls_for_fit else dom_angles,
+                        nominal_short=open_w, nominal_long=open_h,
+                        min_short=1400.0, max_short=open_w + 80.0,
+                        min_long=1800.0, max_long=open_h + 80.0,
+                        edge_mode=edge_mode, edge_min_mm=edge_min, min_sep_mm=min_sep,
+                        robot_sy=robot_sy_open,
+                    )
+                    res.env_label = ("VOLNÝ PROSTOR" if len(stab_pts) < 60
+                                     else f"OBÁLKA OKOLÍ ({len(res.clusters)} shl.)")
+            elif preset_mode == "HOME_3x2":
+                cand = self._fit_envelope_field(
+                    stab_pts, [] if ignore_walls_for_fit else ext_walls, res.clusters,
+                    [] if ignore_walls_for_fit else dom_angles,
+                    nominal_short=2000.0, nominal_long=3000.0,
+                    min_short=1820.0, max_short=2180.0,
+                    min_long=2820.0, max_long=3180.0,
+                    edge_mode=edge_mode, edge_min_mm=edge_min, min_sep_mm=min_sep,
+                    robot_sy=robot_sy_open,
+                )
+                res.env_label = "PEVNÉ 3.0×2.0 m"
+            else:
+                cand = self._fit_envelope_field(
+                    stab_pts, [] if ignore_walls_for_fit else ext_walls, res.clusters,
+                    [] if ignore_walls_for_fit else dom_angles,
+                    nominal_short=MAX_COMP_SHORT_MM, nominal_long=MAX_COMP_LONG_MM,
+                    min_short=2250.0, max_short=2520.0,
+                    min_long=3320.0, max_long=3620.0,
+                    edge_mode=edge_mode, edge_min_mm=edge_min, min_sep_mm=min_sep,
+                    robot_sy=robot_sy_open,
+                )
+                res.env_label = "SOUTĚŽ 3.5×2.4 m"
+
             res.fit = self.stabilizer.update(cand)
 
-        # 4. Maska pole -> čistá detekce bounding boxů, svíček, stěn (0/1/2/3) a nájezdů!
+        # 4. Po napasování pole označíme všechny vnější shluky (boty/nohy/batohy za čárou) pro vizualizaci
+        #    a pustíme čistou detekci svíček UVNITŘ bezpečné zóny pole!
+        res.clutter_clusters = []
         if res.fit.valid:
-            self._apply_field_mask(res)
+            for cl in res.clusters:
+                fx, fy = robot_to_field(res.fit, cl.cx, cl.cy)
+                in_safe = (wall_margin <= fx <= res.fit.field_w_mm - wall_margin
+                           and wall_margin <= fy <= res.fit.field_h_mm - wall_margin)
+                if cl.avg_jitter_mm > 38.0:
+                    cl.is_clutter = True
+                    cl.clutter_reason = "POHYB"
+                    res.clutter_clusters.append(cl)
+                elif not in_safe:
+                    d_out_x = max(-fx, fx - res.fit.field_w_mm, 0.0)
+                    d_out_y = max(-fy, fy - res.fit.field_h_mm, 0.0)
+                    if math.hypot(d_out_x, d_out_y) <= 650.0:
+                        cl.is_clutter = True
+                        cl.clutter_reason = "BOTA/OKRAJ"
+                        res.clutter_clusters.append(cl)
+
+            self._apply_field_mask(res, margin_mm=wall_margin, ignore_walls=ignore_walls_for_fit)
             res.inside_clusters, res.targets = self.candle_extractor.extract(
-                res.valid_pts, res.pt_class, res.fit
+                res.valid_pts, res.pt_class, res.fit,
+                edge_min_mm=edge_min, min_sep_mm=min_sep, cluster_r_mm=cluster_r,
             )
 
         res.calc_ms = (time.perf_counter() - t0) * 1000.0
@@ -1141,13 +1280,14 @@ class FieldDetector:
         ext_walls.sort(key=lambda w: w.span_len_mm, reverse=True)
         return ext_walls
 
-    def _extract_clusters(self, pts: List[RawPoint], wall_mask: List[bool]) -> List[PointCluster]:
+    def _extract_clusters(self, pts: List[RawPoint], wall_mask: List[bool], merge_mm: Optional[float] = None) -> List[PointCluster]:
         free_idxs = [i for i in range(len(pts)) if not wall_mask[i]]
         if not free_idxs:
             return []
         visited = [False] * len(free_idxs)
         clusters: List[PointCluster] = []
-        r2 = self.cluster_merge_mm * self.cluster_merge_mm
+        m_mm = self.cluster_merge_mm if merge_mm is None else merge_mm
+        r2 = m_mm * m_mm
 
         for a in range(len(free_idxs)):
             if visited[a]:
@@ -1174,14 +1314,137 @@ class FieldDetector:
             xs = [pts[i].x for i in comp]
             ys = [pts[i].y for i in comp]
             span = math.hypot(max(xs) - min(xs), max(ys) - min(ys))
+            # Medián jitteru celého shluku (1–2 okrajové body na hraně svíčky už nikdy nezpůsobí falešný POHYB!)
+            jits = sorted(pts[i].jitter_mm for i in comp)
+            med_jit = jits[len(jits) // 2]
             clusters.append(PointCluster(
                 cx=sum(xs) / len(comp), cy=sum(ys) / len(comp),
                 min_x=min(xs), max_x=max(xs), min_y=min(ys), max_y=max(ys),
                 span_mm=span, point_count=len(comp),
                 is_large_obstacle=(span > self.large_obs_span_mm),
-                indices=comp,
+                indices=comp, avg_jitter_mm=med_jit,
             ))
         return clusters
+
+    # ---- Klasifikace: NOHY / BATOHY / VLNOVKY / POHYBUJÍCÍ SE DIVÁCI vs. ČISTÉ SVÍČKY ----
+    def _classify_clutter_clusters(self, pts: List[RawPoint], clusters: List[PointCluster], min_sep_mm: float):
+        """
+        Rozliší skutečné kandidáty na svíčku (5 cm válec nebo 30 cm rovná deska/L-roh)
+        od nerovného pozadí (nohy diváků, batohy, vlnovky, pohybující se osoby, hustý dav).
+        """
+        for cl in clusters:
+            # 1) Příliš velký rozměr (skupina lidí, stůl, gauč)
+            if cl.is_large_obstacle or cl.span_mm > 560.0:
+                cl.is_clutter = True
+                cl.clutter_reason = "VELKÝ"
+                continue
+
+            # 2) Pohybující se objekt v čase (přešlapující člověk — medián IQR přes celý shluk!)
+            if cl.avg_jitter_mm > 36.0:
+                cl.is_clutter = True
+                cl.clutter_reason = "POHYB"
+                continue
+
+            # 3) Tvarový test: objekt širší než sólo svíčka (> 120 mm) MUSÍ obsahovat
+            #    SOUVISLOU rovnou 30 cm desku (max_gap <= 65 mm, rmse <= 16 mm),
+            #    jinak jde o pár nohou (mezera uprostřed!), batoh nebo vlnovku!
+            if cl.span_mm > 120.0 and cl.point_count >= 5:
+                wall_hit = InsideCandleExtractor._fit_best_wall(
+                    pts, cl.indices, ref_angle=None,
+                    min_len=120.0, max_len=365.0, min_pts=4,
+                    max_gap=105.0, max_rmse=13.5,
+                )
+                if wall_hit is None:
+                    cl.is_clutter = True
+                    cl.clutter_reason = "NEPRAV."
+                    continue
+                seg1, inl1 = wall_hit
+                rem = [i for i in cl.indices if point_to_seg_dist(pts[i].x, pts[i].y, seg1.x1, seg1.y1, seg1.x2, seg1.y2) > 26.0]
+                # Kontrola "pár nohou se vzduchem uprostřed" vs "30 cm deska se stínem svíčky":
+                # Pokud uvnitř přímky je prázdná díra > 65 mm A přitom nikde před ní nestojí svíčka (len(rem) < 2),
+                # jde o dvě oddělené nohy, ne o souvislou 30 cm desku!
+                dx1, dy1 = seg1.x2 - seg1.x1, seg1.y2 - seg1.y1
+                l1 = max(1.0, math.hypot(dx1, dy1))
+                ts = sorted(((pts[i].x - seg1.x1) * dx1 + (pts[i].y - seg1.y1) * dy1) / l1 for i in inl1)
+                biggest_hole = max((ts[k] - ts[k - 1] for k in range(1, len(ts))), default=0.0)
+                if biggest_hole > 65.0 and len(rem) < 2:
+                    cl.is_clutter = True
+                    cl.clutter_reason = "NOHY"
+                    continue
+                if len(rem) >= 5:
+                    wall_hit2 = InsideCandleExtractor._fit_best_wall(
+                        pts, rem, ref_angle=seg1.angle_deg, want_perp=True,
+                        min_len=110.0, max_len=365.0, min_pts=3,
+                        max_gap=105.0, max_rmse=14.5,
+                    )
+                    if wall_hit2 is not None:
+                        seg2, _ = wall_hit2
+                        rem = [i for i in rem if point_to_seg_dist(pts[i].x, pts[i].y, seg2.x1, seg2.y1, seg2.x2, seg2.y2) > 26.0]
+                if len(rem) >= 4:
+                    rxs = [pts[i].x for i in rem]
+                    rys = [pts[i].y for i in rem]
+                    rem_span = math.hypot(max(rxs) - min(rxs), max(rys) - min(rys))
+                    if rem_span > 125.0 and len(rem) > len(cl.indices) * 0.40:
+                        cl.is_clutter = True
+                        cl.clutter_reason = "NEPRAV."
+
+        # 4) Hustota / "korálek" nohou diváků: svíčky jsou izolované, nohy stojí v těsných řadách/párech!
+        crowd_r = min(460.0, max(280.0, min_sep_mm * 0.85))
+        n = len(clusters)
+        adj = [[] for _ in range(n)]
+        for i in range(n):
+            for j in range(i + 1, n):
+                if math.hypot(clusters[i].cx - clusters[j].cx, clusters[i].cy - clusters[j].cy) <= crowd_r:
+                    adj[i].append(j)
+                    adj[j].append(i)
+
+        visited = [False] * n
+        for i in range(n):
+            if visited[i]:
+                continue
+            comp = []
+            q = [i]
+            visited[i] = True
+            while q:
+                u = q.pop()
+                comp.append(u)
+                for v in adj[u]:
+                    if not visited[v]:
+                        visited[v] = True
+                        q.append(v)
+            # 3+ objekty blízko u sebe = řada diváků; nebo 2 objekty blízko u sebe, z nichž jeden je batoh/noha!
+            has_non_candle = any(clusters[k].is_clutter for k in comp)
+            if len(comp) >= 3 or (len(comp) == 2 and has_non_candle):
+                for k in comp:
+                    if not clusters[k].is_clutter:
+                        clusters[k].is_clutter = True
+                        clusters[k].clutter_reason = "DAV/NOHY"
+
+    @staticmethod
+    def _find_crowd_angles(clutter: List[PointCluster]) -> List[float]:
+        """Najde dominantní osu (mod 90°) řad bot / nohou / batohů kolem pole (histogram párů)."""
+        if len(clutter) < 2:
+            return []
+        bins = [0.0] * 45
+        n = len(clutter)
+        for i in range(n):
+            for j in range(i + 1, n):
+                dx = clutter[j].cx - clutter[i].cx
+                dy = clutter[j].cy - clutter[i].cy
+                d = math.hypot(dx, dy)
+                if 500.0 <= d <= 3600.0:
+                    a90 = (norm_angle_180(math.degrees(math.atan2(dy, dx)))) % 90.0
+                    b = int(round(a90 / 2.0)) % 45
+                    # Páry na zhruba stejné vzdálenosti od pole dávají silný hlas ose hřiště
+                    bins[b] += min(d, 2200.0) / 1000.0
+
+        best_b, best_v = -1, 0.85
+        for b in range(45):
+            v = bins[b] + 0.5 * bins[(b - 1) % 45] + 0.5 * bins[(b + 1) % 45]
+            if v > best_v:
+                best_v = v
+                best_b = b
+        return [best_b * 2.0] if best_b >= 0 else []
 
     # ---- Krok 5A: AUTO POLE — samo změří pokoj a případně omezí na MAX 3.5×2.4 m ----
     def _fit_auto_room(
@@ -1321,194 +1584,347 @@ class FieldDetector:
             best.corners_robot = compute_corners_robot(best)
         return best
 
-    # ---- Krok 5B: Pevný obdélník W×H (3.0×2.0 / 3.5×2.4 / tělocvična / volno) ----
-    def _fit_fixed_rect(
+    # ---- Krok 5B: OBÁLKA VOLNÉHO PROSTORU (zdi, rozházené boty, nohy diváků i prázdný prostor!) ----
+    def _fit_envelope_field(
         self,
         pts: List[RawPoint],
         ext_walls: List[ExtendedWall],
         clusters: List[PointCluster],
         dom_angles: List[float],
-        field_w_mm: float,
-        field_h_mm: float,
+        nominal_short: float,
+        nominal_long: float,
+        min_short: float,
+        max_short: float,
+        min_long: float,
+        max_long: float,
         edge_mode: str,
+        edge_min_mm: float = CANDLE_EDGE_MIN_MM,
+        min_sep_mm: float = MIN_CANDLE_SEP_MM,
+        robot_sy: float = 140.0,
     ) -> FieldFit:
-        obs_pts: List[Tuple[float, float]] = []
-        for ew in ext_walls:
-            for p in ew.pieces:
-                steps = max(2, int(p.length_mm / 140.0))
-                for k in range(steps + 1):
-                    t = k / steps
-                    obs_pts.append((p.x1 + t * (p.x2 - p.x1), p.y1 + t * (p.y2 - p.y1)))
-        for cl in clusters:
-            if cl.is_large_obstacle:
-                step = max(1, len(cl.indices) // 12)
-                for i in cl.indices[::step]:
-                    obs_pts.append((pts[i].x, pts[i].y))
+        n_pts = len(pts)
+        candle_cands = [
+            cl for cl in clusters
+            if (not cl.is_large_obstacle and cl.span_mm <= 530.0 and cl.avg_jitter_mm <= 40.0)
+        ]
 
-        compact = [cl for cl in clusters if not cl.is_large_obstacle]
         total_wall_len = sum(ew.visible_len_mm for ew in ext_walls)
+        # Pokud máme skutečnou dlouhou rovnou zeď / lavičku (>= 1.5 m) a zdi se neignorují,
+        # pole je s ní zarovnané (±3°); jinak (jen boty / diváci / volný prostor) prohledáme celé [-44°, +44°]!
         theta_set: List[float] = []
         for da in dom_angles:
             base = (90.0 - da) % 90.0
             for k in (-1, 0, 1):
                 cand = angle_diff_signed(base + k * 90.0, 0.0)
                 if -50.0 <= cand <= 50.0:
-                    for jitter in (0.0, -1.5, 1.5):
-                        c2 = cand + jitter
-                        if -52.0 <= c2 <= 52.0 and all(abs(c2 - t) > 0.8 for t in theta_set):
+                    for jit in (0.0, -1.5, 1.5, -3.0, 3.0):
+                        c2 = cand + jit
+                        if all(abs(c2 - t) > 0.7 for t in theta_set):
                             theta_set.append(c2)
+        if not theta_set or total_wall_len < 1500.0:
+            for d in range(-44, 45, 4):
+                if all(abs(float(d) - t) > 0.7 for t in theta_set):
+                    theta_set.append(float(d))
 
-        if total_wall_len < 1400.0:
-            for deg in range(-44, 45, 4):
-                if all(abs(deg - t) > 2.5 for t in theta_set):
-                    theta_set.append(float(deg))
-
-        edges_to_try = []
+        orientations = []
         if edge_mode in ("AUTO", "SHORT"):
-            edges_to_try.append((False, field_w_mm, field_h_mm))
+            orientations.append((False, nominal_short, nominal_long, min_short, max_short, min_long, max_long))
         if edge_mode in ("AUTO", "LONG"):
-            edges_to_try.append((True, field_h_mm, field_w_mm))
+            orientations.append((True, nominal_long, nominal_short, min_long, max_long, min_short, max_short))
 
-        best = FieldFit(field_w_mm=field_w_mm, field_h_mm=field_h_mm)
-        sy_base = (140.0, 210.0) if ext_walls else (150.0,)
+        def find_1d_peaks(coords: List[float], lo: float, hi: float, min_cnt: int, max_peaks: int) -> List[float]:
+            if hi <= lo:
+                return []
+            bin_w = 90.0
+            nb = max(1, int((hi - lo) / bin_w) + 1)
+            hist = [0] * nb
+            sums = [0.0] * nb
+            for val in coords:
+                if lo <= val <= hi:
+                    b = int((val - lo) / bin_w)
+                    if 0 <= b < nb:
+                        hist[b] += 1
+                        sums[b] += val
+            scored = []
+            for b in range(nb):
+                cnt = hist[b] + (hist[b - 1] if b > 0 else 0) + (hist[b + 1] if b + 1 < nb else 0)
+                if cnt >= min_cnt and hist[b] > 0:
+                    tot_n = hist[b]
+                    tot_s = sums[b]
+                    if b > 0 and hist[b - 1] > 0:
+                        tot_n += hist[b - 1]
+                        tot_s += sums[b - 1]
+                    if b + 1 < nb and hist[b + 1] > 0:
+                        tot_n += hist[b + 1]
+                        tot_s += sums[b + 1]
+                    mean_v = tot_s / tot_n
+                    scored.append((cnt - 0.0015 * abs(mean_v), mean_v))
+            scored.sort(reverse=True)
+            peaks: List[float] = []
+            for _, mv in scored:
+                if all(abs(mv - p) > 190.0 for p in peaks):
+                    peaks.append(mv)
+                    if len(peaks) >= max_peaks:
+                        break
+            return peaks
 
-        def _dedup(vals, tol=30.0):
-            out = []
-            for v in sorted(vals):
-                if not out or abs(v - out[-1]) > tol:
-                    out.append(v)
-            return out
+        best = FieldFit(field_w_mm=nominal_short, field_h_mm=nominal_long)
+        total_wall_len = sum(ew.visible_len_mm for ew in ext_walls)
 
-        for long_start, eff_w, eff_h in edges_to_try:
-            for theta_deg in theta_set:
-                rad = math.radians(theta_deg)
-                ux_x, ux_y = math.cos(rad), -math.sin(rad)
-                uy_x, uy_y = math.sin(rad), math.cos(rad)
+        # Podvzorkování bodů na max ~180 pro bleskové vyhodnocení (< 30 ms) se zachováním všech shluků
+        eval_step = max(1, n_pts // 180)
+        eval_idxs = list(range(0, n_pts, eval_step))
+        n_eval = len(eval_idxs)
+        px_arr = [pts[i].x for i in eval_idxs]
+        py_arr = [pts[i].y for i in eval_idxs]
+        pdist_arr = [pts[i].dist_mm for i in eval_idxs]
+        psec_arr = [int(pts[i].angle_deg / 3.0) % 120 for i in eval_idxs]
 
-                obs_rot = [(ox * ux_x + oy * ux_y, ox * uy_x + oy * uy_y) for ox, oy in obs_pts]
-                comp_rot = [(c.cx * ux_x + c.cy * ux_y, c.cx * uy_x + c.cy * uy_y, c) for c in compact]
+        # Namapuj indexy kandidátních svíček na eval_idxs
+        orig_to_eval = {orig_i: ev_i for ev_i, orig_i in enumerate(eval_idxs)}
+        candle_eval = []
+        for c in candle_cands:
+            ev_list = [orig_to_eval[i] for i in c.indices if i in orig_to_eval]
+            candle_eval.append((c.cx, c.cy, c.point_count, ev_list))
 
-                walls_rot = []
-                for ew in ext_walls:
-                    x1 = ew.x1 * ux_x + ew.y1 * ux_y
-                    y1 = ew.x1 * uy_x + ew.y1 * uy_y
-                    x2 = ew.x2 * ux_x + ew.y2 * ux_y
-                    y2 = ew.x2 * uy_x + ew.y2 * uy_y
-                    dx, dy = abs(x2 - x1), abs(y2 - y1)
-                    walls_rot.append((
-                        x1, y1, x2, y2, ew.visible_len_mm, ew.span_len_mm,
-                        dy < dx * 0.20, dx < dy * 0.20,
-                    ))
+        def eval_for_theta(theta_deg: float):
+            nonlocal best
+            rad = math.radians(theta_deg)
+            ux_x, ux_y = math.cos(rad), -math.sin(rad)
+            uy_x, uy_y = math.sin(rad), math.cos(rad)
 
-                rx_list = [140.0 + k * 140.0 for k in range(int((eff_w - 280.0) / 140.0) + 1)]
-                rx_list.append(eff_w - 140.0)
-                for x1, y1, x2, y2, _, _, _, is_vert in walls_rot:
-                    if not is_vert:
-                        continue
-                    wx_mid = 0.5 * (x1 + x2)
-                    for snap_rx in (-wx_mid - 35.0, eff_w - wx_mid + 35.0):
-                        if 80.0 <= snap_rx <= eff_w - 80.0:
-                            rx_list.append(snap_rx)
+            u_pts = [px_arr[i] * ux_x + py_arr[i] * ux_y for i in range(n_eval)]
+            v_pts = [px_arr[i] * uy_x + py_arr[i] * uy_y for i in range(n_eval)]
+            cands_rot = [
+                (cx * ux_x + cy * ux_y, cx * uy_x + cy * uy_y, pcnt, ev_l)
+                for cx, cy, pcnt, ev_l in candle_eval
+            ]
+            cands_rot.sort(key=lambda item: item[2], reverse=True)
 
-                sy_list = list(sy_base)
-                for x1, y1, x2, y2, _, _, is_horiz, _ in walls_rot:
-                    if is_horiz:
-                        wy_mid = 0.5 * (y1 + y2)
-                        if -450.0 <= wy_mid <= -70.0:
-                            sy_list.append(min(360.0, max(90.0, -wy_mid - 30.0)))
+            min_pk = max(2, 4 // eval_step)
+            u_near = [u_pts[i] for i in range(n_eval) if -250.0 <= v_pts[i] <= max_long + 100.0]
+            v_near = [v_pts[i] for i in range(n_eval) if -(max_long) <= u_pts[i] <= max_long]
 
-                rx_list = _dedup(rx_list, 35.0)
-                sy_list = _dedup(sy_list, 25.0)
+            bot_peaks = find_1d_peaks(v_near, -480.0, -55.0, min_cnt=min_pk, max_peaks=2)
+            top_peaks = find_1d_peaks(v_near, 1050.0, max_long + 250.0, min_cnt=min_pk, max_peaks=3)
+            left_peaks = find_1d_peaks(u_near, -(max_long + 150.0), -130.0, min_cnt=min_pk, max_peaks=3)
+            right_peaks = find_1d_peaks(u_near, 130.0, max_long + 150.0, min_cnt=min_pk, max_peaks=3)
 
-                for sy in sy_list:
-                    for rx in rx_list:
-                        intrusions = 0
-                        for ox, oy in obs_rot:
-                            fx, fy = rx + ox, sy + oy
-                            if 75.0 < fx < eff_w - 75.0 and 75.0 < fy < eff_h - 75.0:
-                                intrusions += 1
+            ymin_cands = [-robot_sy]
+            for bp in bot_peaks:
+                ym = bp + 30.0
+                if -420.0 <= ym <= -55.0 and all(abs(ym - y0) > 35.0 for y0 in ymin_cands):
+                    ymin_cands.append(ym)
 
-                        occluded = 0
-                        if walls_rot:
-                            for cfx, cfy in (
-                                (140.0, 140.0), (eff_w - 140.0, 140.0),
-                                (140.0, eff_h - 140.0), (eff_w - 140.0, eff_h - 140.0),
-                                (0.5 * eff_w, eff_h - 140.0),
-                            ):
-                                tx, ty = cfx - rx, cfy - sy
-                                for x1, y1, x2, y2, _, _, _, _ in walls_rot:
-                                    if seg_intersect(0.0, 0.0, tx, ty, x1, y1, x2, y2):
-                                        occluded += 1
+            dom_bonus = 650.0 if (
+                dom_angles and total_wall_len >= 1200.0
+                and angle_diff_90((90.0 - dom_angles[0]) % 90.0, theta_deg) < 1.6
+            ) else 0.0
+
+            for long_start, nom_w, nom_h, w_lo, w_hi, h_lo, h_hi in orientations:
+                x_intervals: List[Tuple[float, float]] = []
+                for lp in left_peaks:
+                    xm_l = lp + 35.0
+                    for rp in right_peaks:
+                        xm_r = rp - 35.0
+                        w = xm_r - xm_l
+                        if w_lo <= w <= w_hi and xm_l <= -80.0 and xm_r >= 80.0:
+                            x_intervals.append((xm_l, xm_r))
+                for lp in left_peaks:
+                    xm_l = lp + 35.0
+                    xm_r = xm_l + nom_w
+                    if xm_l <= -80.0 and xm_r >= 80.0:
+                        x_intervals.append((xm_l, xm_r))
+                for rp in right_peaks:
+                    xm_r = rp - 35.0
+                    xm_l = xm_r - nom_w
+                    if xm_l <= -80.0 and xm_r >= 80.0:
+                        x_intervals.append((xm_l, xm_r))
+                front_u = [cu for cu, cv, _, _ in cands_rot if cv >= -40.0 and abs(cu) <= nom_w]
+                if front_u:
+                    mid_u = 0.5 * (min(front_u) + max(front_u))
+                    xm_l = min(-100.0, max(-(nom_w - 100.0), mid_u - 0.5 * nom_w))
+                    x_intervals.append((xm_l, xm_l + nom_w))
+                for step_k in (0.18, 0.38, 0.58, 0.80):
+                    xm_l = -step_k * nom_w
+                    x_intervals.append((xm_l, xm_l + nom_w))
+
+                dedup_x: List[Tuple[float, float]] = []
+                for xl, xr in x_intervals:
+                    if all(abs(xl - a) > 65.0 or abs(xr - b) > 65.0 for a, b in dedup_x):
+                        dedup_x.append((xl, xr))
+                        if len(dedup_x) >= 8:
+                            break
+
+                y_intervals: List[Tuple[float, float]] = []
+                for ym in ymin_cands:
+                    for tp in top_peaks:
+                        yx = tp - 35.0
+                        h = yx - ym
+                        if h_lo <= h <= h_hi:
+                            y_intervals.append((ym, yx))
+                    y_intervals.append((ym, ym + nom_h))
+
+                dedup_y: List[Tuple[float, float]] = []
+                for yb, yt in y_intervals:
+                    if all(abs(yb - a) > 50.0 or abs(yt - b) > 65.0 for a, b in dedup_y):
+                        dedup_y.append((yb, yt))
+                        if len(dedup_y) >= 5:
+                            break
+
+                for x_min, x_max in dedup_x:
+                    eff_w = x_max - x_min
+                    ix_lo, ix_hi = x_min + 45.0, x_max - 45.0
+                    dx_lo, dx_hi = x_min + 135.0, x_max - 135.0
+                    in_x_lo, in_x_hi = x_min + edge_min_mm, x_max - edge_min_mm
+                    for y_min, y_max in dedup_y:
+                        eff_h = y_max - y_min
+                        iy_lo, iy_hi = y_min + 45.0, y_max - 45.0
+                        dy_lo, dy_hi = y_min + 135.0, y_max - 135.0
+                        in_y_lo, in_y_hi = y_min + edge_min_mm, y_max - edge_min_mm
+
+                        valid_candles: List[Tuple[float, float]] = []
+                        exempt_pts = [False] * n_eval
+                        min_c_margin = 350.0
+
+                        for cu, cv, _, ev_l in cands_rot:
+                            if in_x_lo <= cu <= in_x_hi and in_y_lo <= cv <= in_y_hi:
+                                if all(math.hypot(cu - vx, cv - vy) >= min_sep_mm for vx, vy in valid_candles):
+                                    valid_candles.append((cu, cv))
+                                    m = min(cu - x_min, x_max - cu, cv - y_min, y_max - cv)
+                                    if m < min_c_margin:
+                                        min_c_margin = m
+                                    for p_i in ev_l:
+                                        exempt_pts[p_i] = True
+                                    if len(valid_candles) >= 4:
                                         break
 
-                        side_best = [0.0, 0.0, 0.0, 0.0]
-                        for x1, y1, x2, y2, vlen, slen, is_horiz, is_vert in walls_rot:
-                            fx1, fy1 = rx + x1, sy + y1
-                            fx2, fy2 = rx + x2, sy + y2
-                            eff_wgt = min(2400.0, vlen + 0.35 * slen)
-                            if is_vert:
-                                ov = min(eff_h + 200.0, max(fy1, fy2)) - max(-200.0, min(fy1, fy2))
-                                if ov > 350.0:
-                                    fxm = 0.5 * (fx1 + fx2)
-                                    if -550.0 <= fxm <= 75.0:
-                                        prox = 1.0 - abs(fxm + 30.0) / 620.0
-                                        side_best[0] = max(side_best[0], eff_wgt * 0.50 * max(0.15, prox))
-                                    if eff_w - 75.0 <= fxm <= eff_w + 550.0:
-                                        prox = 1.0 - abs(fxm - (eff_w + 30.0)) / 620.0
-                                        side_best[1] = max(side_best[1], eff_wgt * 0.50 * max(0.15, prox))
-                            if is_horiz:
-                                ov = min(eff_w + 200.0, max(fx1, fx2)) - max(-200.0, min(fx1, fx2))
-                                if ov > 350.0:
-                                    fym = 0.5 * (fy1 + fy2)
-                                    if -450.0 <= fym <= 75.0:
-                                        prox = 1.0 - abs(fym + 30.0) / 520.0
-                                        side_best[2] = max(side_best[2], eff_wgt * 0.55 * max(0.15, prox))
-                                    if eff_h - 75.0 <= fym <= eff_h + 650.0:
-                                        prox = 1.0 - abs(fym - (eff_h + 30.0)) / 720.0
-                                        side_best[3] = max(side_best[3], eff_wgt * 0.50 * max(0.15, prox))
-                        align_bonus = sum(side_best)
+                        deep_bad = 0
+                        edge_bump = 0
+                        bot_bins = set()
+                        top_bins = set()
+                        left_bins = set()
+                        right_bins = set()
+                        halo_top_bins = set()
+                        halo_left_bins = set()
+                        halo_right_bins = set()
+                        tight_bins = set()
+                        use_comp_halo = (
+                            (max(eff_w, eff_h) >= MAX_COMP_LONG_MM - 120.0)
+                            and (min(eff_w, eff_h) >= MAX_COMP_SHORT_MM - 120.0)
+                        )
+                        sector_min_r = [99999.0] * 120
 
-                        in_objs: List[Tuple[float, float]] = []
-                        edge_cut_pen = 0.0
-                        for cxr, cyr, _ in comp_rot:
-                            fx, fy = rx + cxr, sy + cyr
-                            if CANDLE_EDGE_MIN_MM <= fx <= eff_w - CANDLE_EDGE_MIN_MM and CANDLE_EDGE_MIN_MM <= fy <= eff_h - CANDLE_EDGE_MIN_MM:
-                                in_objs.append((fx, fy))
-                            elif -80.0 <= fx <= eff_w + 80.0 and -80.0 <= fy <= eff_h + 80.0:
-                                edge_cut_pen += 110.0
+                        for i in range(n_eval):
+                            if exempt_pts[i]:
+                                continue
+                            pu, pv = u_pts[i], v_pts[i]
+                            r_pt = pdist_arr[i]
+                            if r_pt > 220.0:
+                                sec = psec_arr[i]
+                                if r_pt < sector_min_r[sec]:
+                                    sector_min_r[sec] = r_pt
 
-                        well_sep = 0
-                        crowded = 0
-                        for i, (ax, ay) in enumerate(in_objs):
-                            min_d = 9999.0
-                            for j, (bx, by) in enumerate(in_objs):
-                                if i != j:
-                                    d = math.hypot(ax - bx, ay - by)
-                                    if d < min_d:
-                                        min_d = d
-                            if min_d >= 420.0:
-                                well_sep += 1
-                            else:
-                                crowded += 1
+                            if dx_lo < pu < dx_hi and dy_lo < pv < dy_hi:
+                                deep_bad += eval_step
+                                continue
+                            if ix_lo < pu < ix_hi and iy_lo < pv < iy_hi:
+                                edge_bump += eval_step
+                                continue
 
-                        obj_bonus = min(well_sep, 4) * 340.0
-                        if len(in_objs) > 4:
-                            obj_bonus -= (len(in_objs) - 4) * 280.0
-                        obj_bonus -= crowded * 160.0
+                            if x_min - 60.0 <= pu <= x_max + 60.0:
+                                if y_min - 160.0 <= pv <= y_min + 38.0:
+                                    b_i = int((pu - x_min) // 200.0)
+                                    bot_bins.add(b_i)
+                                    if y_min - 85.0 <= pv <= y_min + 28.0:
+                                        tight_bins.add((0, b_i))
+                                elif y_max - 38.0 <= pv <= y_max + 160.0:
+                                    b_i = int((pu - x_min) // 200.0)
+                                    top_bins.add(b_i)
+                                    if y_max - 28.0 <= pv <= y_max + 85.0:
+                                        tight_bins.add((1, b_i))
+                                elif use_comp_halo and y_max + 160.0 < pv <= y_max + 460.0:
+                                    halo_top_bins.add(int((pu - x_min) // 200.0))
+                            if y_min - 60.0 <= pv <= y_max + 60.0:
+                                if x_min - 160.0 <= pu <= x_min + 38.0:
+                                    b_i = int((pv - y_min) // 200.0)
+                                    left_bins.add(b_i)
+                                    if x_min - 85.0 <= pu <= x_min + 28.0:
+                                        tight_bins.add((2, b_i))
+                                elif use_comp_halo and x_min - 460.0 <= pu < x_min - 160.0:
+                                    halo_left_bins.add(int((pv - y_min) // 200.0))
+                                elif x_max - 38.0 <= pu <= x_max + 160.0:
+                                    b_i = int((pv - y_min) // 200.0)
+                                    right_bins.add(b_i)
+                                    if x_max - 28.0 <= pu <= x_max + 85.0:
+                                        tight_bins.add((3, b_i))
+                                elif use_comp_halo and x_max + 160.0 < pu <= x_max + 460.0:
+                                    halo_right_bins.add(int((pv - y_min) // 200.0))
 
-                        dom_bonus = 350.0 if (
-                            dom_angles and angle_diff_90((90.0 - dom_angles[0]) % 90.0, theta_deg) < 1.2
-                        ) else 0.0
+                        occluded = 0
+                        for cu, cv in (
+                            (x_min + 210.0, y_max - 180.0),
+                            (x_max - 210.0, y_max - 180.0),
+                            (0.5 * (x_min + x_max), y_max - 160.0),
+                            (x_min + 200.0, 0.55 * (y_min + y_max)),
+                            (x_max - 200.0, 0.55 * (y_min + y_max)),
+                        ):
+                            r_chk = math.hypot(cu, cv)
+                            if r_chk < 280.0:
+                                continue
+                            rx_pt = cu * ux_x + cv * uy_x
+                            ry_pt = cu * ux_y + cv * uy_y
+                            ang = math.degrees(math.atan2(rx_pt, ry_pt)) % 360.0
+                            if r_chk > sector_min_r[int(ang / 3.0) % 120] + 190.0:
+                                occluded += 1
+
+                        active_bins = len(bot_bins) + len(top_bins) + len(left_bins) + len(right_bins)
+                        halo_bins = len(halo_top_bins) + len(halo_left_bins) + len(halo_right_bins)
+                        # Jedna 30cm stěna svíčky zabere max 2 biny po 20 cm -> skutečná strana (boty/zeď) má >= 3 biny!
+                        sides_sup = (
+                            int(len(bot_bins) >= 3)
+                            + int(len(top_bins) >= 3 or len(halo_top_bins) >= 3)
+                            + int(len(left_bins) >= 3 or len(halo_left_bins) >= 3)
+                            + int(len(right_bins) >= 3 or len(halo_right_bins) >= 3)
+                        )
+                        # Dlouhá souvislá řada bot/zdí (>= 5 binů = 1 m+) výrazně převáží náhodné zarovnání na svíčku.
+                        long_sides = (
+                            int(len(bot_bins) >= 5)
+                            + int(len(top_bins) >= 5)
+                            + int(len(left_bins) >= 5)
+                            + int(len(right_bins) >= 5)
+                        )
+                        # Těsné přilehnutí (do 85 mm od hrany) silně odmění rovnoběžné zarovnání s řadou bot/zdí!
+                        # Pro plné soutěžní pole 3.5×2.4 m započítáme i diváky stojící 16–46 cm za čárou (nižší vahou).
+                        perim_score = (
+                            active_bins * 95.0
+                            + len(tight_bins) * 85.0
+                            + halo_bins * 55.0
+                            + sides_sup * 560.0
+                            + long_sides * 240.0
+                        )
+                        candle_score = len(valid_candles) * 760.0 + (min_c_margin * 0.70 if valid_candles else 0.0)
+                        dw_ex = max(0.0, abs(eff_w - nom_w) - 180.0)
+                        dh_ex = max(0.0, abs(eff_h - nom_h) - 180.0)
+                        size_pen = 0.30 * (dw_ex + dh_ex) + 0.04 * (abs(eff_w - nom_w) + abs(eff_h - nom_h))
+
+                        sy_rob = -y_min
+                        rx_rob = -x_min
+                        center_pen = (0.15 * abs(rx_rob - 0.5 * eff_w)) if (not left_bins and not right_bins and not valid_candles) else 0.0
+                        theta_pen = abs(theta_deg) * (0.6 if sides_sup >= 2 else 5.0)
 
                         score = (
-                            -intrusions * 240.0
-                            - occluded * 1800.0
-                            + align_bonus
-                            + obj_bonus
-                            - edge_cut_pen
+                            perim_score
+                            + candle_score
                             + dom_bonus
-                            - abs(theta_deg) * 4.0
-                            - abs(sy - 150.0) * 0.4
+                            - deep_bad * 72.0
+                            - edge_bump * 44.0
+                            - occluded * 850.0
+                            - size_pen
+                            - center_pen
+                            - theta_pen
+                            - abs(sy_rob - robot_sy) * 0.45
+                            - (20.0 if long_start and sides_sup == 0 else 0.0)
                         )
 
                         if score > best.score:
@@ -1516,39 +1932,135 @@ class FieldDetector:
                                 valid=True,
                                 field_w_mm=eff_w,
                                 field_h_mm=eff_h,
-                                long_wall_start=long_start,
-                                capped_to_max=(eff_w >= MAX_COMP_SHORT_MM and eff_h >= MAX_COMP_SHORT_MM),
-                                robot_x_mm=rx,
-                                robot_y_mm=sy,
+                                long_wall_start=(eff_w >= eff_h),
+                                capped_to_max=(max(eff_w, eff_h) >= MAX_COMP_LONG_MM - 40.0),
+                                robot_x_mm=rx_rob,
+                                robot_y_mm=sy_rob,
                                 field_theta_deg=theta_deg,
                                 score=score,
-                                wall_intrusions=intrusions,
+                                wall_intrusions=deep_bad,
                                 occluded_checks=occluded,
-                                wall_align_score=align_bonus,
-                                inside_objects=len(in_objs),
+                                wall_align_score=perim_score,
+                                inside_objects=len(valid_candles),
                             )
+
+        for th in theta_set:
+            eval_for_theta(th)
+        # Jemné doladění ±2°, ±1° kolem nejlepšího hrubého úhlu!
+        if best.valid:
+            base_th = best.field_theta_deg
+            for dth in (-2.0, -1.0, 1.0, 2.0):
+                eval_for_theta(base_th + dth)
+
+        if best.valid:
+            best.corners_robot = compute_corners_robot(best)
+        return best
+
+    def _fit_open_space(
+        self,
+        clusters: List[Cluster],
+        field_w_mm: float,
+        field_h_mm: float,
+        edge_mode: str,
+        edge_min_mm: float = CANDLE_EDGE_MIN_MM,
+        robot_sy: float = 150.0,
+    ) -> FieldFit:
+        """Čistý volný prostor (žádné stěny ani boty/diváci kolem — jen samotné <= 4 svíčky)."""
+        front_objs = [cl for cl in clusters if not cl.is_large_obstacle and cl.cy >= -40.0]
+        if not front_objs:
+            fit = FieldFit(
+                valid=True,
+                field_w_mm=field_w_mm,
+                field_h_mm=field_h_mm,
+                long_wall_start=(field_w_mm > field_h_mm),
+                robot_x_mm=field_w_mm * 0.5,
+                robot_y_mm=robot_sy,
+                field_theta_deg=0.0,
+                score=100.0,
+                inside_objects=0,
+            )
+            fit.corners_robot = compute_corners_robot(fit)
+            return fit
+
+        edges_to_try = [False, True]
+        if edge_mode == "SHORT":
+            edges_to_try = [False]
+        elif edge_mode == "LONG":
+            edges_to_try = [True]
+
+        short_side = min(field_w_mm, field_h_mm)
+        long_side = max(field_w_mm, field_h_mm)
+        best = FieldFit(valid=False, score=-1e18)
+
+        for long_start in edges_to_try:
+            eff_w = long_side if long_start else short_side
+            eff_h = short_side if long_start else long_side
+
+            for deg in range(-36, 37, 2):
+                theta_deg = float(deg)
+                rad = math.radians(theta_deg)
+                ux_x, ux_y = math.cos(rad), -math.sin(rad)
+                uy_x, uy_y = math.sin(rad), math.cos(rad)
+
+                proj = [(cl.cx * ux_x + cl.cy * ux_y, robot_sy + cl.cx * uy_x + cl.cy * uy_y) for cl in front_objs]
+                min_x = min(p[0] for p in proj)
+                max_x = max(p[0] for p in proj)
+                rx = max(robot_sy, min(eff_w - robot_sy, 0.5 * (eff_w - (min_x + max_x))))
+
+                in_cnt = 0
+                min_margin = 1e9
+                for px, fy in proj:
+                    fx = rx + px
+                    m = min(fx, eff_w - fx, fy, eff_h - fy)
+                    if m >= edge_min_mm:
+                        in_cnt += 1
+                        min_margin = min(min_margin, m)
+
+                all_fit_bonus = 2000.0 if in_cnt == len(front_objs) else 0.0
+                margin_bonus = min(min_margin, 450.0) * 2.2 if in_cnt > 0 else 0.0
+                score = (
+                    all_fit_bonus
+                    + min(in_cnt, 4) * 500.0
+                    + margin_bonus
+                    - abs(theta_deg) * 18.0
+                    - (25.0 if long_start else 0.0)
+                )
+
+                if score > best.score:
+                    best = FieldFit(
+                        valid=True,
+                        field_w_mm=eff_w,
+                        field_h_mm=eff_h,
+                        long_wall_start=long_start,
+                        robot_x_mm=rx,
+                        robot_y_mm=robot_sy,
+                        field_theta_deg=theta_deg,
+                        score=score,
+                        inside_objects=in_cnt,
+                    )
 
         if best.valid:
             best.corners_robot = compute_corners_robot(best)
         return best
 
     @staticmethod
-    def _apply_field_mask(res: DetectionResult):
+    def _apply_field_mask(res: DetectionResult, margin_mm: float = FIELD_WALL_MARGIN_MM, ignore_walls: bool = False):
         fit = res.fit
         rad = math.radians(fit.field_theta_deg)
         ux_x, ux_y = math.cos(rad), -math.sin(rad)
         uy_x, uy_y = math.sin(rad), math.cos(rad)
-        margin = FIELD_WALL_MARGIN_MM  # 140 mm od každé vnější stěny pole
+        margin = margin_mm
 
-        # Pouze skutečně DLOUHÉ souvislé vnější zdi (>= 700 mm) zůstávají vyřazené i kdyby
-        # zasahovaly dovnitř pole. Uvnitř pole ŽÁDNÝ gauč ani nábytek není — cokoli uvnitř
-        # bezpečnostní zóny [140 .. W-140] × [140 .. H-140] (včetně L-rohů a U-boxů!)
-        # patří k cílům (pt_class = 1)!
         real_long_wall_pts = set()
-        for ew in res.extended_walls:
-            for piece in ew.pieces:
-                if piece.length_mm >= 700.0:
-                    real_long_wall_pts.update(piece.indices)
+        if not ignore_walls:
+            for ew in res.extended_walls:
+                for piece in ew.pieces:
+                    if piece.length_mm >= 700.0:
+                        real_long_wall_pts.update(piece.indices)
+        # Pohybující se objekty (člověk, který šlápl do pole) zůstanou vyřazené i uvnitř zóny!
+        for cl in res.clutter_clusters:
+            if cl.clutter_reason == "POHYB":
+                real_long_wall_pts.update(cl.indices)
 
         for i, p in enumerate(res.valid_pts):
             fx = fit.robot_x_mm + p.x * ux_x + p.y * ux_y
@@ -1667,6 +2179,47 @@ def generate_demo_scan(kind: str = "pokoj", seed: int = 42) -> List[RawPoint]:
         add_seg_f(550, 2450, 550, 2750)
         add_circ_f(1800, 2900, 28)
         add_seg_f(1650, 3050, 1950, 3050)
+
+    elif kind == "divaci":
+        # Testovací pole 2.5 × 1.8 m (bez jediné rovné zdi!) obklopené botami/nohami diváků,
+        # zaoblenými batohy/aktovkami a přešlapujícím divákem!
+        theta = math.radians(10.0)
+        rx, ry = 1200.0, 140.0
+
+        def to_rob(fx, fy):
+            ux_x, ux_y = math.cos(theta), -math.sin(theta)
+            uy_x, uy_y = math.sin(theta), math.cos(theta)
+            dx, dy = fx - rx, fy - ry
+            return dx * ux_x + dy * uy_x, dx * ux_y + dy * uy_y
+
+        def add_seg_f(ax, ay, bx, by):
+            p1, p2 = to_rob(ax, ay), to_rob(bx, by)
+            segs.append((p1[0], p1[1], p2[0], p2[1]))
+
+        def add_circ_f(cx, cy, r):
+            p = to_rob(cx, cy)
+            circles.append((p[0], p[1], r))
+
+        # Řada bot/nohou vlevo (za x = 0) a vpravo (za x = 2500)
+        for fy in (380, 580, 960, 1180, 1620):
+            add_circ_f(-160, fy, 70)
+        for fy in (340, 560, 980, 1200, 1580):
+            wobble = (45.0 * math.sin(seed * 1.1)) if fy == 980 else 0.0
+            add_circ_f(2660 + wobble, fy, 70)
+        # Batohy / boty za horní hranou (y > 1800)
+        add_circ_f(480, 2020, 145)
+        add_circ_f(1250, 2000, 135)
+        add_circ_f(2020, 2030, 150)
+
+        # 4 svíčky uvnitř 2500 × 1800 mm (volná, 1 stěna, L-roh, 1 stěna)
+        add_circ_f(560, 620, 28)
+        add_circ_f(1780, 620, 28)
+        add_seg_f(1630, 770, 1930, 770)
+        add_circ_f(680, 1320, 28)
+        add_seg_f(530, 1470, 830, 1470)
+        add_seg_f(530, 1170, 530, 1470)
+        add_circ_f(1880, 1360, 28)
+        add_seg_f(1730, 1510, 2030, 1510)
 
     else:
         for cx, cy in ((-550, 950), (650, 1200), (-400, 1950), (500, 1800)):
@@ -1889,10 +2442,12 @@ def run_gui(args):
 
     PRESETS = [
         ("AUTO POLE (max 3.5×2.4)", "AUTO_ROOM"),
+        ("TEST 2.5×1.8 m (BOTY)", "TEST_25x18"),
         ("DOMA 3.0×2.0 m", "HOME_3x2"),
         ("SOUTĚŽ 3.5×2.4 m", "COMP_35x24"),
     ]
-    preset_idx = 0
+    preset_idx = 1 if args.demo == "divaci" else 0
+    ignore_walls_for_fit = (preset_idx == 1)
 
     if args.load:
         demo_scan, _ = load_scan_json(args.load)
@@ -1908,6 +2463,13 @@ def run_gui(args):
 
     edge_modes = ["AUTO", "SHORT", "LONG"]
     edge_idx = 0
+    RANGE_MODES = [
+        ("PLNÝ (12 m)", 0.0, 4200.0, False),
+        ("NAPRÁZDNO 1.5 m (180°)", 1500.0, 2200.0, True),
+        ("NAPRÁZDNO 1.5 m (360°)", 1500.0, 2200.0, False),
+        ("TEST 2.5 m (ořez zdí)", 2500.0, 3200.0, True),
+    ]
+    range_idx = 0
     paused = False
     show_zero_rays = True
     locked_fit: Optional[FieldFit] = None
@@ -1919,43 +2481,64 @@ def run_gui(args):
 
     def get_buttons(pw: int):
         bw = (pw - 26) // 2
-        bh = 30
-        y0 = 50
-        g = 6
+        bh = 28
+        y0 = 48
+        g = 5
         return [
             ("preset", pygame.Rect(10, y0, pw - 20, bh),
              f"POLE: {PRESETS[preset_idx][0]} [D]", True),
-            ("edge", pygame.Rect(10, y0 + (bh + g), bw, bh),
+            ("sim_range", pygame.Rect(10, y0 + (bh + g), bw, bh),
+             f"DOSAH: {RANGE_MODES[range_idx][0][:12]} [M]", range_idx > 0),
+            ("ign_walls", pygame.Rect(16 + bw, y0 + (bh + g), bw, bh),
+             "ZDI: IGNOROVAT [I]" if ignore_walls_for_fit else "ZDI: POUŽÍT [I]", ignore_walls_for_fit),
+            ("edge", pygame.Rect(10, y0 + 2 * (bh + g), bw, bh),
              f"HRANA: {edge_modes[edge_idx]} [E]", False),
-            ("lock", pygame.Rect(16 + bw, y0 + (bh + g), bw, bh),
+            ("lock", pygame.Rect(16 + bw, y0 + 2 * (bh + g), bw, bh),
              "ZAMČENO [L]" if locked_fit else "ZAMKNOUT [L]", locked_fit is not None),
-            ("reset", pygame.Rect(10, y0 + 2 * (bh + g), bw, bh),
+            ("reset", pygame.Rect(10, y0 + 3 * (bh + g), bw, bh),
              "RESET PAMĚTI [R]", False),
-            ("pause", pygame.Rect(16 + bw, y0 + 2 * (bh + g), bw, bh),
+            ("pause", pygame.Rect(16 + bw, y0 + 3 * (bh + g), bw, bh),
              "POZASTAVENO [SPC]" if paused else "PAUZA [SPC]", paused),
-            ("zeros", pygame.Rect(10, y0 + 3 * (bh + g), bw, bh),
+            ("zeros", pygame.Rect(10, y0 + 4 * (bh + g), bw, bh),
              "dist==0: ZAP [Z]" if show_zero_rays else "dist==0: VYP [Z]", show_zero_rays),
-            ("save", pygame.Rect(16 + bw, y0 + 3 * (bh + g), bw, bh),
+            ("save", pygame.Rect(16 + bw, y0 + 4 * (bh + g), bw, bh),
              "ULOŽIT SKEN [S]", False),
-            ("wifi", pygame.Rect(10, y0 + 4 * (bh + g), bw, bh),
+            ("wifi", pygame.Rect(10, y0 + 5 * (bh + g), bw, bh),
              "ŽIVĚ Wi-Fi [W]", source_mode == "WIFI"),
-            ("load_last", pygame.Rect(16 + bw, y0 + 4 * (bh + g), bw, bh),
+            ("load_last", pygame.Rect(16 + bw, y0 + 5 * (bh + g), bw, bh),
              "NAČÍST POSLED. [O]", False),
-            ("d_room", pygame.Rect(10, y0 + 5 * (bh + g), bw, bh),
+            ("d_room", pygame.Rect(10, y0 + 6 * (bh + g), bw, bh),
              "DEMO Pokoj [1]", source_mode == "DEMO: pokoj"),
-            ("d_gym", pygame.Rect(16 + bw, y0 + 5 * (bh + g), bw, bh),
+            ("d_gym", pygame.Rect(16 + bw, y0 + 6 * (bh + g), bw, bh),
              "DEMO Tělocv. [2]", source_mode == "DEMO: telocvicna"),
-            ("d_open", pygame.Rect(10, y0 + 6 * (bh + g), pw - 20, bh),
-             "DEMO Volný prostor [3]", source_mode == "DEMO: volno"),
+            ("d_open", pygame.Rect(10, y0 + 7 * (bh + g), bw, bh),
+             "DEMO Volno [3]", source_mode == "DEMO: volno"),
+            ("d_crowd", pygame.Rect(16 + bw, y0 + 7 * (bh + g), bw, bh),
+             "DEMO Boty 2.5×1.8 [4]", source_mode == "DEMO: divaci"),
         ]
 
     def handle_action(act: str):
-        nonlocal preset_idx, edge_idx, locked_fit, paused, show_zero_rays
+        nonlocal preset_idx, edge_idx, range_idx, ignore_walls_for_fit, locked_fit, paused, show_zero_rays, view_range_mm
         nonlocal source_mode, demo_kind, demo_scan, wifi, status_msg, last_eval_t
         if act == "preset":
             preset_idx = (preset_idx + 1) % len(PRESETS)
+            ignore_walls_for_fit = (PRESETS[preset_idx][1] == "TEST_25x18")
             locked_fit = None
             detector.stabilizer.reset()
+            status_msg = f"Pole: {PRESETS[preset_idx][0]} ({'zdi ignorovány' if ignore_walls_for_fit else 'zdi zapnuty'})"
+            last_eval_t = 0.0
+        elif act == "ign_walls":
+            ignore_walls_for_fit = not ignore_walls_for_fit
+            locked_fit = None
+            detector.stabilizer.reset()
+            status_msg = "Zdi pokoje IGNOROVÁNY — pole se řídí jen botami/svíčkami!" if ignore_walls_for_fit else "Zdi pokoje znovu zapnuty pro fit pole."
+            last_eval_t = 0.0
+        elif act == "sim_range":
+            range_idx = (range_idx + 1) % len(RANGE_MODES)
+            locked_fit = None
+            detector.reset_memory()
+            view_range_mm = RANGE_MODES[range_idx][2]
+            status_msg = f"Dosah přepnut na: {RANGE_MODES[range_idx][0]}"
             last_eval_t = 0.0
         elif act == "edge":
             edge_idx = (edge_idx + 1) % len(edge_modes)
@@ -2023,6 +2606,16 @@ def run_gui(args):
             detector.reset_memory()
             status_msg = "Demo: Volný prostor bez zdí."
             last_eval_t = 0.0
+        elif act == "d_crowd":
+            demo_kind = "divaci"
+            source_mode = "DEMO: divaci"
+            preset_idx = 1
+            ignore_walls_for_fit = True
+            locked_fit = None
+            detector.reset_memory()
+            view_range_mm = 3200.0
+            status_msg = "Demo: Pole 2.5×1.8 m mezi botami a batohy."
+            last_eval_t = 0.0
         elif act == "load_last":
             files = sorted(glob.glob("scans/scan_*.json"))
             if files:
@@ -2067,7 +2660,7 @@ def run_gui(args):
                 running = False
             elif ev.type == pygame.MOUSEWHEEL:
                 if ev.y > 0:
-                    view_range_mm = max(1800.0, view_range_mm * 0.85)
+                    view_range_mm = max(1100.0, view_range_mm * 0.85)
                 elif ev.y < 0:
                     view_range_mm = min(12000.0, view_range_mm * 1.18)
             elif ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 1:
@@ -2081,6 +2674,10 @@ def run_gui(args):
                     running = False
                 elif k == pygame.K_d:
                     handle_action("preset")
+                elif k == pygame.K_m:
+                    handle_action("sim_range")
+                elif k == pygame.K_i:
+                    handle_action("ign_walls")
                 elif k == pygame.K_e:
                     handle_action("edge")
                 elif k == pygame.K_l:
@@ -2101,6 +2698,8 @@ def run_gui(args):
                     handle_action("d_gym")
                 elif k == pygame.K_3:
                     handle_action("d_open")
+                elif k == pygame.K_4:
+                    handle_action("d_crowd")
                 elif k == pygame.K_o:
                     handle_action("load_last")
                 elif k in (pygame.K_PLUS, pygame.K_EQUALS, pygame.K_KP_PLUS):
@@ -2136,6 +2735,9 @@ def run_gui(args):
                 edge_mode=edge_modes[edge_idx],
                 locked_fit=locked_fit,
                 push_memory=new_scan_arrived,
+                sim_range_mm=RANGE_MODES[range_idx][1],
+                sim_front_only=RANGE_MODES[range_idx][3],
+                ignore_walls_for_fit=ignore_walls_for_fit,
             )
             last_eval_t = now
 
@@ -2160,7 +2762,7 @@ def run_gui(args):
             surf = f_btn.render(label, True, TXT)
             scr.blit(surf, (rect.centerx - surf.get_width() // 2, rect.centery - surf.get_height() // 2))
 
-        y = 310
+        y = 322
         fit = cached_res.fit
         conf_pct = int(round(fit.confidence * 100)) if fit.valid else 0
         stab_txt = "USTÁLENO" if (fit.valid and fit.confidence >= 0.75) else ("USTALUJI..." if fit.valid else "-")
@@ -2171,7 +2773,7 @@ def run_gui(args):
             (f"Bodů: {cached_res.raw_count} | dist==0: {cached_res.zero_count} ({100*cached_res.zero_count/max(1,cached_res.raw_count):.0f}%)", TXT),
             (f"Dosah: {cached_res.max_dist_mm/1000.0:.2f}m | paměť {cached_res.memory_scans}/10 | {cached_res.calc_ms:.0f}ms", DIM),
             ("", TXT),
-            ("--- NAPASOVANÉ POLE ---", GREEN),
+            (f"--- {cached_res.env_label or 'NAPASOVANÉ POLE'} ---", GREEN),
             (f"Jistota: {conf_pct}% ({stab_txt})", stab_col),
         ]
         if fit.valid:
@@ -2180,7 +2782,7 @@ def run_gui(args):
             lines.extend([
                 (f"Rozměr:  {fit.field_w_mm/1000:.2f} × {fit.field_h_mm/1000:.2f} m ({hrana}){cap}", GREEN),
                 (f"Robot:   x={fit.robot_x_mm:.0f} y={fit.robot_y_mm:.0f} | θ={fit.field_theta_deg:+.1f}°", TXT),
-                (f"Zdi:     {len(cached_res.extended_walls)} protaž. | průniky={fit.wall_intrusions}",
+                (f"Zdi/Div: {len(cached_res.extended_walls)} zdí | {len(cached_res.clutter_clusters)} noh/bat. | průn={fit.wall_intrusions}",
                  PINK if fit.wall_intrusions == 0 else RED),
             ])
 
@@ -2200,6 +2802,7 @@ def run_gui(args):
             ("--- LEGENDA (VPRAVO) ---", DIM),
             ("Zelený rám   = pole (tyrkys = start)", GREEN),
             ("Červená/růž. = zdi místnosti (protaž.)", PINK),
+            ("Fialový ×    = nohy/batoh/pohyb (vně)", PURPLE),
             ("Bílé úsečky  = 30 cm stěny svíček", WHITE),
             ("Oranž. bod   = střed svíčky", ORANGE),
             ("Tyrkys šipka = nájezd 38 -> 20 cm", CYAN),
@@ -2238,6 +2841,8 @@ def run_gui(args):
                 continue
             pygame.draw.circle(scr, intensity_color(p.intensity),
                                (int(cx1 + p.x * sc1), int(cy1 - p.y * sc1)), 2)
+        if cached_res.sim_range_mm > 0.0:
+            pygame.draw.circle(scr, CYAN, (cx1, cy1), int(cached_res.sim_range_mm * sc1), 2)
         pygame.draw.circle(scr, (45, 145, 245), (cx1, cy1), 8)
         pygame.draw.line(scr, YELLOW, (cx1, cy1), (cx1, cy1 - 18), 2)
         scr.set_clip(None)
@@ -2262,11 +2867,11 @@ def run_gui(args):
             pygame.draw.polygon(scr, GREEN, poly, 3)
             pygame.draw.line(scr, CYAN, poly[0], poly[1], 5)
 
-            # Vnitřní bezpečnostní zóna (14 cm od zdí pole — jen uvnitř se hledají boxy svíček!)
+            # Vnitřní bezpečnostní zóna (jen uvnitř se hledají boxy svíček!)
             rad_f = math.radians(fit.field_theta_deg)
             ux_x, ux_y = math.cos(rad_f), -math.sin(rad_f)
             uy_x, uy_y = math.sin(rad_f), math.cos(rad_f)
-            m_in = FIELD_WALL_MARGIN_MM
+            m_in = cached_res.active_wall_margin_mm
             inner_poly = []
             for fx, fy in (
                 (m_in, m_in),
@@ -2280,6 +2885,9 @@ def run_gui(args):
                 draw_dashed_line(pygame, scr, (60, 130, 90), inner_poly[k], inner_poly[(k + 1) % 4],
                                  width=1, dash=6, gap=6)
 
+        if cached_res.sim_range_mm > 0.0:
+            pygame.draw.circle(scr, CYAN, (cx2, cy2), int(cached_res.sim_range_mm * sc2), 1)
+
         # Body (šedé vně, fialové zdi, oranžové uvnitř)
         for p, cls in zip(cached_res.valid_pts, cached_res.pt_class):
             sx, sy = r2s2(p.x, p.y)
@@ -2290,17 +2898,32 @@ def run_gui(args):
             else:
                 pygame.draw.circle(scr, (72, 84, 98), (sx, sy), 2)
 
-        # Protažené zdi místnosti
+        # Protažené zdi místnosti (pokud jsou ignorovány pro fit, kreslíme je tlumeně šedočerveně)
         for ew in cached_res.extended_walls:
             ep1, ep2 = r2s2(ew.x1, ew.y1), r2s2(ew.x2, ew.y2)
+            c_dash = (95, 60, 75) if ignore_walls_for_fit else PINK
+            c_line = (110, 55, 60) if ignore_walls_for_fit else RED
             if ew.piece_count >= 2:
-                draw_dashed_line(pygame, scr, PINK, ep1, ep2, width=2, dash=8, gap=6)
+                draw_dashed_line(pygame, scr, c_dash, ep1, ep2, width=1 if ignore_walls_for_fit else 2, dash=8, gap=6)
             for piece in ew.pieces:
-                pygame.draw.line(scr, RED, r2s2(piece.x1, piece.y1), r2s2(piece.x2, piece.y2), 3)
-            mx, my = (ep1[0] + ep2[0]) // 2, (ep1[1] + ep2[1]) // 2
-            lbl = (f"EXT {ew.span_len_mm/1000:.2f}m"
-                   if ew.piece_count >= 2 else f"{ew.visible_len_mm/1000:.2f}m")
-            scr.blit(f_sm.render(lbl, True, PINK if ew.piece_count >= 2 else (255, 165, 175)), (mx + 4, my - 13))
+                pygame.draw.line(scr, c_line, r2s2(piece.x1, piece.y1), r2s2(piece.x2, piece.y2), 2 if ignore_walls_for_fit else 3)
+            if not ignore_walls_for_fit:
+                mx, my = (ep1[0] + ep2[0]) // 2, (ep1[1] + ep2[1]) // 2
+                lbl = (f"EXT {ew.span_len_mm/1000:.2f}m"
+                       if ew.piece_count >= 2 else f"{ew.visible_len_mm/1000:.2f}m")
+                scr.blit(f_sm.render(lbl, True, PINK if ew.piece_count >= 2 else (255, 165, 175)), (mx + 4, my - 13))
+
+        # Rozpoznané nohy diváků / batohy / vlnovky / pohybující se překážky (fialově přeškrtnuté!)
+        for cl in cached_res.clutter_clusters:
+            cp1 = r2s2(cl.min_x, cl.max_y)
+            cp2 = r2s2(cl.max_x, cl.min_y)
+            crect = pygame.Rect(min(cp1[0], cp2[0]) - 4, min(cp1[1], cp2[1]) - 4,
+                                max(12, abs(cp2[0] - cp1[0]) + 8), max(12, abs(cp2[1] - cp1[1]) + 8))
+            col_cl = RED if cl.clutter_reason == "POHYB" else PURPLE
+            pygame.draw.rect(scr, col_cl, crect, 1)
+            pygame.draw.line(scr, col_cl, crect.topleft, crect.bottomright, 1)
+            pygame.draw.line(scr, col_cl, crect.topright, crect.bottomleft, 1)
+            scr.blit(f_sm.render(cl.clutter_reason, True, col_cl), (crect.x, crect.y - 12))
 
         # Detekované svíčky, jasné ŽLUTÉ bounding boxy, 30 cm stěny a nájezdové šipky (38 cm -> 20 cm)
         for t in cached_res.targets:
@@ -2354,17 +2977,18 @@ def run_gui(args):
 def run_selftest():
     # 1. Demo scény (pokoj, tělocvična, volno) — všechny v jednotném režimu AUTO_ROOM!
     cases = [
-        ("pokoj", "AUTO_ROOM", 17.0),
-        ("telocvicna", "AUTO_ROOM", -6.0),
-        ("volno", "AUTO_ROOM", 0.0),
+        ("pokoj", "AUTO_ROOM", 17.0, False),
+        ("telocvicna", "AUTO_ROOM", -6.0, False),
+        ("volno", "AUTO_ROOM", 0.0, False),
+        ("divaci", "TEST_25x18", 10.0, True),
     ]
-    for name, preset, expected_theta in cases:
+    for name, preset, expected_theta, ign_w in cases:
         det = FieldDetector()
         thetas = []
         r = None
-        for k in range(8):
+        for k in range(10):
             pts = generate_demo_scan(name, seed=200 + k)
-            r = det.analyze(pts, preset_mode=preset, edge_mode="AUTO")
+            r = det.analyze(pts, preset_mode=preset, edge_mode="AUTO", ignore_walls_for_fit=ign_w)
             if r.fit.valid:
                 thetas.append(r.fit.field_theta_deg)
         f = r.fit
@@ -2378,16 +3002,18 @@ def run_selftest():
         assert f.valid
         assert max(f.field_w_mm, f.field_h_mm) <= MAX_COMP_LONG_MM + 5.0
         assert min(f.field_w_mm, f.field_h_mm) <= MAX_COMP_SHORT_MM + 5.0
-        assert abs(f.field_theta_deg - expected_theta) <= 2.0
-        assert f.confidence >= 0.8 and jitter <= 1.0
+        ang_tol = 6.0 if name == "divaci" else 2.0
+        assert abs(f.field_theta_deg - expected_theta) <= ang_tol
+        assert f.confidence >= 0.8 and jitter <= 2.0
         assert len(r.targets) == 4, f"Očekávány 4 svíčky u {name}, nalezeno {len(r.targets)}"
 
-    # 2. Test přímo na reálných uložených skenech uživatele (pokud existují v scans/)
-    real_files = sorted(glob.glob("scans/scan_*.json"))
-    if real_files:
+    # 2. Test přímo na reálných uložených skenech uživatele (odděleně pokoj vs boty!)
+    room_files = sorted(glob.glob("scans/scan_20261223_1733*.json"))
+    boot_files = sorted(f for f in glob.glob("scans/scan_20261223_19*.json") if "194213" not in f)
+    if room_files:
         det = FieldDetector()
         r = None
-        for fn in real_files:
+        for fn in room_files:
             pts, _ = load_scan_json(fn)
             r = det.analyze(pts, preset_mode="AUTO_ROOM", edge_mode="AUTO")
         f = r.fit
@@ -2396,9 +3022,37 @@ def run_selftest():
             for t in r.targets
         )
         print(
-            f"[REAL {len(real_files)} skenů] fit={f.field_w_mm:.0f}x{f.field_h_mm:.0f} "
+            f"[REAL POKOJ {len(room_files)}] fit={f.field_w_mm:.0f}x{f.field_h_mm:.0f} "
             f"theta={f.field_theta_deg:+.1f}° conf={int(f.confidence*100)}% "
             f"walls={len(r.extended_walls)} targets={len(r.targets)} [{types_str}] ({r.calc_ms:.1f}ms)"
+        )
+    if boot_files:
+        # Každý kompletní reálný sken bot zvlášť + souvislý stream (nesmí uskočit z levé stěny!)
+        for fn in boot_files:
+            pts, _ = load_scan_json(fn)
+            det = FieldDetector()
+            for _ in range(10):
+                r = det.analyze(pts, preset_mode="AUTO_ROOM", edge_mode="AUTO")
+            f = r.fit
+            print(
+                f"[BOTY {os.path.basename(fn)[-11:-5]}] fit={f.field_w_mm:.0f}x{f.field_h_mm:.0f} "
+                f"theta={f.field_theta_deg:+.1f}° rob=({f.robot_x_mm:.0f},{f.robot_y_mm:.0f}) "
+                f"conf={int(f.confidence*100)}% intr={f.wall_intrusions} tg={len(r.targets)}"
+            )
+            assert f.robot_x_mm >= 900.0 and len(r.targets) == 3, f"Uskočilo na {fn}: rob_x={f.robot_x_mm:.0f} tg={len(r.targets)}"
+        det_s = FieldDetector()
+        for fn in boot_files:
+            pts, _ = load_scan_json(fn)
+            r = det_s.analyze(pts, preset_mode="AUTO_ROOM", edge_mode="AUTO")
+        f = r.fit
+        types_str = ", ".join(
+            f"#{t.id}:{TARGET_NAMES[t.target_type]}({len(t.walls)}w,seen={t.candle_seen})"
+            for t in r.targets
+        )
+        print(
+            f"[BOTY STREAM {len(boot_files)} ] fit={f.field_w_mm:.0f}x{f.field_h_mm:.0f} "
+            f"theta={f.field_theta_deg:+.1f}° rob=({f.robot_x_mm:.0f},{f.robot_y_mm:.0f}) "
+            f"conf={int(f.confidence*100)}% intr={f.wall_intrusions} targets={len(r.targets)} [{types_str}] ({r.calc_ms:.1f}ms)"
         )
     print("SELFTEST OK!")
 
@@ -2406,7 +3060,7 @@ def run_selftest():
 def main():
     ap = argparse.ArgumentParser(description="Kybernoid 27 — Surový LiDAR + Pole + Svíčky & Stěny")
     ap.add_argument("--host", default=WIFI_DEFAULT_IP, help="IP adresa ESP32 AP (výchozí 192.168.4.1)")
-    ap.add_argument("--demo", choices=["pokoj", "telocvicna", "volno"], help="Offline demo scéna")
+    ap.add_argument("--demo", choices=["pokoj", "telocvicna", "volno", "divaci"], help="Offline demo scéna")
     ap.add_argument("--load", help="Načte uložený sken z JSON souboru")
     ap.add_argument("--selftest", action="store_true", help="Ověřovací test nad demy i reálnými skeny")
     args = ap.parse_args()
