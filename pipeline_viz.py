@@ -108,20 +108,18 @@ class AnchorTracker:
             if best_i >= 0:
                 it = self.items[best_i]
                 matched.add(best_i)
-                # Exponenciální hlasování o počtu stěn (1 chybný snímek nikdy nezamkne falešný L-roh,
-                # ale 4–5 skutečných snímků zblízka typ plynule přepne!)
-                votes = it.setdefault("wall_votes", {0: 0.0, 1: 0.0, 2: 0.0, 3: 0.0})
-                for k_v in votes:
-                    votes[k_v] *= 0.88
-                cur_w = min(3, len(t.walls))
-                votes[cur_w] = votes.get(cur_w, 0.0) + (1.35 if t.candle_seen else 0.90)
-                best_w = max(votes, key=lambda k_v: votes[k_v])
+                # Pravidlo "ZBLÍZKA VIDÍME LÍP": pamatujeme si nejbližší vzdálenost pohledu
+                d_curr = math.hypot(t.candle_x, t.candle_y)
+                best_d_view = it.get("best_view_mm", 9999.0)
+                is_close = (d_curr <= 1450.0) or (d_curr <= best_d_view + 220.0)
+                if d_curr < best_d_view:
+                    it["best_view_mm"] = d_curr
 
-                alpha = 0.25 if self.locked else 0.22
+                alpha = 0.25 if (self.locked and is_close) else (0.12 if self.locked else 0.22)
                 if not self.locked:
                     it["fx"] = (1.0 - alpha) * it["fx"] + alpha * bfx
                     it["fy"] = (1.0 - alpha) * it["fy"] + alpha * bfy
-                if t.candle_seen or not it["seen"]:
+                if (t.candle_seen and is_close) or not it["seen"]:
                     it["cx"] = (1.0 - alpha) * it["cx"] + alpha * t.field_x
                     it["cy"] = (1.0 - alpha) * it["cy"] + alpha * t.field_y
                 it["hits"] += 1
@@ -136,19 +134,49 @@ class AnchorTracker:
                     fv.point_to_seg_dist(it["cx"], it["cy"], *ww) >= 68.0
                     for ww in cand_world_walls
                 )
-                # Zkontroluj, zda stávající uložené stěny neprotínají aktualizovanou svíčku
                 old_walls = it.get("world_walls", [])
                 old_bad = any(
                     fv.point_to_seg_dist(it["cx"], it["cy"], *ww) < 68.0
                     for ww in old_walls
                 )
 
-                if walls_clear and (cur_w == best_w or old_bad or not old_walls):
+                cur_w = min(3, len(t.walls))
+                # Počet čistých potvrzení L-rohu (>= 2 stěny bez kolize se svíčkou)
+                if walls_clear and cur_w >= 2:
+                    it["l_confirm_hits"] = it.get("l_confirm_hits", 0) + (2 if is_close else 1)
+
+                # Exponenciální hlasování o počtu stěn (vážené blízkostí!)
+                votes = it.setdefault("wall_votes", {0: 0.0, 1: 0.0, 2: 0.0, 3: 0.0})
+                if is_close or not it.get("confirmed_l", False):
+                    for k_v in votes:
+                        votes[k_v] *= 0.90
+                    w_gain = (1.6 if is_close else 0.75) * (1.2 if t.candle_seen else 0.85)
+                    votes[cur_w] = votes.get(cur_w, 0.0) + w_gain
+                best_w = max(votes, key=lambda k_v: votes[k_v])
+
+                # Jakmile byl L-roh alespoň 3× čistě potvrzen (zblízka nebo bez kolize),
+                # z dálky už ho NIKDY neshodíme zpět na 1 stěnu!
+                if it.get("l_confirm_hits", 0) >= 3 and cur_w >= 2 and walls_clear:
+                    it["confirmed_l"] = True
+
+                # Povol přepsání stěn:
+                #  - vždy při upgradu na potvrzený L-roh (walls_clear)
+                #  - nebo při stejném počtu stěn zblízka (zpřesnění geometrie)
+                #  - nikdy nedowngraduj potvrzený L-roh jen kvůli oddálení robota!
+                allow_update = False
+                if walls_clear:
+                    if cur_w >= 2 and it.get("l_confirm_hits", 0) >= 3:
+                        allow_update = True
+                    elif it.get("confirmed_l", False):
+                        allow_update = (cur_w >= it["walls"] and is_close)
+                    elif cur_w == best_w or old_bad or not old_walls:
+                        allow_update = True
+
+                if allow_update:
                     it["type"] = min(fv.TARGET_UBOX, cur_w)
                     it["walls"] = cur_w
                     it["world_walls"] = cand_world_walls
                 elif old_bad:
-                    # Odstraň každou starou stěnu, která protíná skutečnou svíčku!
                     clean_old = [
                         ww for ww in old_walls
                         if fv.point_to_seg_dist(it["cx"], it["cy"], *ww) >= 68.0
@@ -156,6 +184,9 @@ class AnchorTracker:
                     it["world_walls"] = clean_old
                     it["walls"] = len(clean_old)
                     it["type"] = min(fv.TARGET_UBOX, len(clean_old))
+                    if len(clean_old) < 2:
+                        it["confirmed_l"] = False
+                        it["l_confirm_hits"] = 0
 
                 # VŽDY přepočítej nájezdovou šipku přímo ze skutečné polohy svíčky a jejích světových stěn
                 # (nikdy nemůže zůstat zamrzlá na opačné straně stěny mimo pole!)
@@ -200,6 +231,9 @@ class AnchorTracker:
                     "world_wp": (wfx, wfy),
                     "world_end": (efx, efy),
                     "seen": t.candle_seen,
+                    "best_view_mm": math.hypot(t.candle_x, t.candle_y),
+                    "l_confirm_hits": 1 if len(t.walls) >= 2 else 0,
+                    "confirmed_l": False,
                 })
 
     def estimate_pose_from_boxes(
