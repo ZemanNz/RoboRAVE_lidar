@@ -38,9 +38,9 @@ constexpr float ROBOT_RADIUS_MM   = 110.0f;
 constexpr float START_EDGE_MM     = 150.0f;
 constexpr float CANDLE_CLEAR_MM   = 240.0f;   // větší odstup trasy od ostatních svíček (24 cm)
 constexpr float WALL_CLEAR_MM     = 175.0f;   // bezpečnější odstup trasy od stěny
-constexpr float TURN_SPEED_PCT    = 25.0f;    // max povolená rychlost v turn_gyro()
-constexpr float DRIVE_SPEED_PCT   = 45.0f;    // svižný přejezd po poli
-constexpr float APPROACH_SPEED_PCT = 40.0f;   // svižný finální dojezd s LiDAR korekcí
+constexpr float TURN_SPEED_PCT    = 35.0f;    // rychlé otáčení (RBCX v aktuálním FW ořezává na 25 %)
+constexpr float DRIVE_SPEED_PCT   = 70.0f;    // vohulený přejezd po poli (RBCX v aktuálním FW ořezává na 60 %)
+constexpr float APPROACH_SPEED_PCT = 55.0f;   // rychlý finální dojezd s LiDAR korekcí
 constexpr uint32_t EXTINGUISH_MS  = 2500;
 constexpr int   MAX_CANDLES       = 4;
 constexpr int   MAX_WALLS         = 8;
@@ -285,6 +285,9 @@ public:
         _bannedObsCount = 0;
         _hasPendingBan = false;
     }
+
+    bool isDone() const { return _state == State::DONE; }
+    int  candleCount() const { return _candleCount; }
 
     // Započítá zaseknutí u aktuální cílové svíčky; při 5. zaseknutí svíčku vyřadí, pojede k jiné a bude hledat novou!
     void recordTargetStuck(const char* reason) {

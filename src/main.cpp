@@ -187,6 +187,19 @@ static bool autoFov = true;      // na startu 180°, po vyjetí do pole automati
 static bool gyroZeroed = false;  // true po vynulování gyra RBCX na startovní úhel 0.0°
 static bool freeLocMode = false; // klávesa L: volný pohyb robotem rukou + živá lokalizace podle kotev
 
+// ---- Autonomní mise bez simulátoru (tlačítko RIGHT na RBCX nebo BOOT na ESP32) ----
+#define BOOT_BTN_PIN 0
+enum AutoMissionState : uint8_t {
+    AUTO_IDLE = 0,
+    AUTO_WAIT_START,
+    AUTO_RUNNING
+};
+static AutoMissionState autoState       = AUTO_IDLE;
+static uint32_t         autoStartMs     = 0;
+static uint32_t         autoLastStepMs  = 0;
+static bool             prevStartBtn    = false;
+static uint32_t         lastBtnEdgeMs   = 0;
+
 // ---- Komunikace s RBCX (dvě jednoduché struktury) ----
 static StavPacket stav;
 static uint32_t   posledniStavMs = 0;
@@ -781,6 +794,7 @@ static void zpracujRadekPc(char* line) {
     if (strncmp(line, "SIM ", 4) == 0) {
         simMode = true;
         if (strcmp(line, "SIM STOP") == 0) {
+            autoState = AUTO_IDLE;
             posliDoRbcx(CMD_STOP);
             sim.handleLine(line);
         } else {
@@ -813,6 +827,7 @@ static void zpracujRadekPc(char* line) {
                 gyroZeroed = false;
             }
             if (isReset) {
+                autoState = AUTO_IDLE;
                 autoFov = true;
                 config.fov_limited = true; // zpět na předních 180° na startu
                 resetujSjednocenouDetekci(true);
@@ -996,10 +1011,86 @@ void setup() {
 
     lidar.init();
     sim.begin();
+    pinMode(BOOT_BTN_PIN, INPUT_PULLUP);
     fieldDet  = new fd::FieldDetector();
     candleExt = new uct::InsideCandleExtractor();
     Serial.printf("# [INIT] Kybernoid 27 | Wi-Fi AP '%s' (%s UDP:%u TCP:%u) | offset=183° | heap=%u B\n",
                   WIFI_AP_SSID, WiFi.softAPIP().toString().c_str(), WIFI_UDP_PORT, WIFI_TCP_PORT, ESP.getFreeHeap());
+}
+
+static void spustiSimPrikaz(const char* cmd) {
+    char buf[64];
+    strncpy(buf, cmd, sizeof(buf) - 1);
+    buf[sizeof(buf) - 1] = '\0';
+    zpracujRadekPc(buf);
+}
+
+static void obsluzAutonomniStart() {
+    bool btnNow = (rbcxPripojeno() && stav.btnRight) || (digitalRead(BOOT_BTN_PIN) == LOW);
+    uint32_t now = millis();
+    bool pressedEdge = (btnNow && !prevStartBtn && (now - lastBtnEdgeMs) > 400);
+    prevStartBtn = btnNow;
+    if (pressedEdge) {
+        lastBtnEdgeMs = now;
+        if (autoState != AUTO_IDLE) {
+            // Druhý stisk během běhu = okamžitý nouzový STOP
+            autoState = AUTO_IDLE;
+            posliDoRbcx(CMD_STOP);
+            sim.addLog("AUTONOMNÍ MISE: ZASTAVENO tlačítkem!");
+            Serial.println(F("# [AUTO] STOP tlacitkem"));
+            odesliSimStavTed(true);
+            return;
+        }
+        // Nový autonomní start bez simulátoru: počkáme 1 s (až se ustálí pole + svíčky) a vyjedeme!
+        simMode = true;
+        freeLocMode = false;
+        autoState = AUTO_WAIT_START;
+        autoStartMs = now;
+        sim.addLog("AUTONOMNÍ START: čekám 1 s na ustálení pole a svíček...");
+        Serial.println(F("# [AUTO] START tlacitkem - cekam 1 s..."));
+        odesliSimStavTed(true);
+        return;
+    }
+
+    if (autoState == AUTO_WAIT_START) {
+        uint32_t elapsed = now - autoStartMs;
+        bool ready = (fieldDet && (fieldDet->isLocked() || fieldDet->lastFit().valid) &&
+                      anchorTrk.itemCount() >= 1 && anchorTrk.totalUpdates() >= 4);
+        if (elapsed >= 1000 && (ready || elapsed >= 2800)) {
+            spustiSimPrikaz("SIM MODE LIDAR");
+            spustiSimPrikaz("SIM SCALE 1.0");
+            spustiSimPrikaz("SIM ROBOT 1");
+            spustiSimPrikaz("SIM SNAP");
+            if (sim.candleCount() <= 0) {
+                autoState = AUTO_IDLE;
+                sim.addLog("AUTONOMNÍ START: nevidím žádnou svíčku – mise zrušena!");
+                Serial.println(F("# [AUTO] Zadna svicka nenalezena, zruseno."));
+                odesliSimStavTed(true);
+                return;
+            }
+            autoState = AUTO_RUNNING;
+            autoLastStepMs = now;
+            Serial.printf("# [AUTO] SNAPSHOT hotov (%d svicek) -> VYJIZDIM!\n", sim.candleCount());
+            sim.addLog("AUTONOMNÍ MISE: SNAPSHOT hotov -> jedu samostatně!");
+            odesliSimStavTed(true);
+        }
+        return;
+    }
+
+    if (autoState == AUTO_RUNNING) {
+        if (sim.isDone()) {
+            autoState = AUTO_IDLE;
+            Serial.println(F("# [AUTO] MISE HOTOVA!"));
+            sim.addLog("AUTONOMNÍ MISE: HOTOVO!");
+            odesliSimStavTed(true);
+            return;
+        }
+        if (now - autoLastStepMs >= 120) {
+            spustiSimPrikaz("SIM STEP");
+            autoLastStepMs = millis();
+            odesliSimStavTed(true);
+        }
+    }
 }
 
 void loop() {
@@ -1046,6 +1137,9 @@ void loop() {
     // 3. Stav z RBCX (každých 40 ms) a 1-paketový výstup pro sim_viz.py
     aktualizujStavRbcx();
     sim.setRbcxStatus(rbcxPripojeno(), stav.gyroOk, stav.uhel, stav.ujetoMm);
+
+    // 4. Autonomní start a běh mise bez simulátoru (tlačítko RIGHT na RBCX nebo BOOT na ESP32)
+    obsluzAutonomniStart();
 
     if (simMode) {
         odesliSimStavTed();
