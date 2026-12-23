@@ -557,7 +557,10 @@ public:
                 if (isWarmup || inCloseZone || isCloser) {
                     if (dCurr < it.bestViewDistMm) it.bestViewDistMm = dCurr;
 
-                    const float alpha = 0.18f;  // Hladké EMA průměrování jako v lidar_viz.py (žádné skokové překreslení šumem)
+                    // Při náhlém objevení další stěny zblízka (např. 1 stěna -> L-roh po zastavení)
+                    // aktualizuj stěny i směr nájezdu OKAMŽITĚ (nečekej 10 skenů přes pomalou EMA)!
+                    bool newWallFound = (loc.wall_count > it.target.wall_count) || (loc.type > it.target.type);
+                    const float alpha = (inCloseZone && newWallFound) ? 0.85f : (inCloseZone ? 0.35f : 0.18f);
                     it.target.candle_x = (1.0f - alpha) * it.target.candle_x + alpha * cx;
                     it.target.candle_y = (1.0f - alpha) * it.target.candle_y + alpha * cy;
 

@@ -12,7 +12,8 @@
 
 #define WIFI_UDP_PORT       3334
 #define SIM_WIFI_MAGIC      0x5349  // "SI"
-#define SIM_WIFI_MAX_RAW    60      // max 60 živých bodů LiDARu (120 int16)
+#define SIM_WIFI_MAX_RAW    60      // max 60 živých bodů uvnitř pole (120 int16)
+#define SIM_WIFI_MAX_FRAW   60      // max 60 surových 360° bodů celého okolí pro náhled pole
 #define SIM_WIFI_MAX_CANDS  4
 #define SIM_WIFI_MAX_WALLS  8
 
@@ -102,6 +103,15 @@ struct SimWifiPacket {
     WifiWall   smWalls[SIM_WIFI_MAX_WALLS];
     WifiAnchor anchors[SIM_WIFI_MAX_CANDS];
     int16_t    rawXY[SIM_WIFI_MAX_RAW * 2];
+
+    uint16_t fieldW;        // detekovaná šířka pole v mm (výchozí 2400)
+    uint16_t fieldH;        // detekovaná výška pole v mm (výchozí 3500)
+    int16_t  fieldThetaCdeg;// natočení pole * 100
+    uint8_t  fieldEnv;      // 0=NEZNAMO, 1=VOLNO, 2=MISTNOST, 3=OBALKA
+    uint8_t  fieldLocked;   // 1 = pole zamčeno ze startu
+    uint8_t  fieldConfPct;  // jistota detekce pole 0..100 %
+    uint8_t  fieldRawCount; // počet surových 360° bodů okolí
+    int16_t  fieldRawXY[SIM_WIFI_MAX_FRAW * 2];
 
     char     lastCmd[32];
     char     lastLog[96];

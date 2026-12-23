@@ -25,8 +25,8 @@ import pygame
 import serial
 from serial.tools import list_ports
 
-WIN_W, WIN_H = 1320, 980
-PANEL_W = 560
+WIN_W, WIN_H = 1360, 980
+PANEL_W = 600
 
 BG       = (18, 20, 24)
 PANEL_BG = (26, 29, 35)
@@ -75,6 +75,8 @@ _UDP_WALL_FMT   = "<hhhh"
 _UDP_SMCAND_FMT = "<hhhhBH"
 _UDP_ANC_FMT    = "<hh"
 _UDP_RAW_FMT    = "<120h"
+_UDP_FIELD_FMT  = "<HHhBBBB"
+_UDP_FRAW_FMT   = "<120h"
 _UDP_TAIL_FMT   = "<32s96s"
 _UDP_PKT_SIZE   = (
     struct.calcsize(_UDP_HDR_FMT)
@@ -84,8 +86,12 @@ _UDP_PKT_SIZE   = (
     + 8 * struct.calcsize(_UDP_WALL_FMT)
     + 4 * struct.calcsize(_UDP_ANC_FMT)
     + struct.calcsize(_UDP_RAW_FMT)
+    + struct.calcsize(_UDP_FIELD_FMT)
+    + struct.calcsize(_UDP_FRAW_FMT)
     + struct.calcsize(_UDP_TAIL_FMT)
 )
+
+FIELD_ENV_NAMES = ["NEZNÁMÉ", "VOLNO", "MÍSTNOST", "OBÁLKA/BOTY"]
 
 
 def unpack_sim_wifi_packet(data):
@@ -149,6 +155,15 @@ def unpack_sim_wifi_packet(data):
     off += struct.calcsize(_UDP_RAW_FMT)
     raw = list(raw_all[:min(raw_cnt, 60) * 2])
 
+    fw_mm, fh_mm, fth_cdeg, fenv, flock, fconf, fraw_cnt = struct.unpack_from(_UDP_FIELD_FMT, data, off)
+    off += struct.calcsize(_UDP_FIELD_FMT)
+    if fw_mm < 1000 or fh_mm < 1000:
+        fw_mm, fh_mm = 2400, 3500
+
+    fraw_all = struct.unpack_from(_UDP_FRAW_FMT, data, off)
+    off += struct.calcsize(_UDP_FRAW_FMT)
+    fraw = list(fraw_all[:min(fraw_cnt, 60) * 2])
+
     cmd_b, log_b = struct.unpack_from(_UDP_TAIL_FMT, data, off)
     last_cmd = cmd_b.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
     last_log = log_b.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
@@ -185,7 +200,9 @@ def unpack_sim_wifi_packet(data):
         "loff": loff,
         "fps": fps,
         "scans": scans,
-        "field": [2400.0, 3500.0],
+        "field": [float(fw_mm), float(fh_mm)],
+        "field_info": [fenv, flock, fconf, fth_cdeg * 0.01],
+        "field_raw": fraw,
         "real": real_on,
         "scale": scale,
         "rbcx": rbcx_ok,
@@ -760,6 +777,7 @@ class SimViz:
         self.waiting_real = False
         self.rx_buf = b""
         self.last_reconnect = 0.0
+        self.free_loc = False
         self.last_udp_log_seq = 0
         self.orig_static_map = None  # Původní statická mapa ze startovního SNAPSHOTu (levá mapka)
 
@@ -797,7 +815,7 @@ class SimViz:
         self.btn_type = Button((x, y, half, 35), "NOVÁ: 1 STĚNA", None, "1 / 2 / 3")
         self.btn_demo = Button((x + half + 10, y, half, 35), "DEMO SVÍČKY", "SIM DEMO", "s stěnami")
         y += 41
-        self.btn_source = Button((x, y, half, 35), "ZDROJ: PC", None, "L")
+        self.btn_source = Button((x, y, half, 35), "ZDROJ: PC", None, "Z")
         self.btn_clear = Button((x + half + 10, y, half, 35), "SMAZAT SVÍČKY", "SIM CLEAR", "")
         y += 41
         third = (w - 20) // 3
@@ -1209,6 +1227,14 @@ class SimViz:
             ]
             if mode == "LIDAR":
                 rows.append(("LiDAR", f"{st.get('fps', 0):.1f} Hz, skenů {st.get('scans', 0)}, vidí {len(st.get('live', []))} svíček"))
+                fi = st.get("field_info")
+                if fi and len(fi) >= 4:
+                    fenv, flock, fconf, fth = fi
+                    ename = FIELD_ENV_NAMES[fenv] if 0 <= fenv < len(FIELD_ENV_NAMES) else "?"
+                    ltag = "ZAMČ." if flock else "HLEDÁ"
+                    rows.append(("Pole", f"{self.field_w_mm/1000:.2f}×{self.field_h_mm/1000:.2f}m {ename} [{ltag} {fconf}%]"))
+                if self.free_loc:
+                    rows.append(("Pohyb [L]", "AKTIVNÍ (360° + kotvy)"))
             if not self.local_mode:
                 if st.get("rbcx", 0):
                     rows.append(("RBCX", f"OK | gyro={st.get('ryaw', 0):.1f}° | ujeto={st.get('rdist', 0):.0f} mm"))
@@ -1231,9 +1257,9 @@ class SimViz:
         src_name = "Python" if self.local_mode else "ESP32"
         self.scr.blit(self.f_b.render(f"Průběh mise ({src_name}):", True, ACCENT), (20, y))
         y += 22
-        radar_h = 330
+        radar_h = 258
         radar_top = WIN_H - radar_h - 10
-        log_h = max(84, radar_top - y - 10)
+        log_h = max(72, radar_top - y - 10)
         log_area = pygame.Rect(16, y, PANEL_W - 32, log_h)
         pygame.draw.rect(self.scr, (16, 18, 22), log_area, border_radius=6)
         lines = []
@@ -1249,14 +1275,93 @@ class SimViz:
             self.scr.blit(self.f_s.render(wl, True, col), (log_area.left + 64, ly))
             ly += 17
 
-        # Dvě obdélníkové statické mapy vedle sebe: vlevo PŮVODNÍ (SNAPSHOT), vpravo AKTUALIZOVANÁ (ŽIVĚ)
-        gap = 8
-        half_w = (PANEL_W - 32 - gap) // 2
-        self.draw_dual_static_maps(
-            pygame.Rect(16, radar_top, half_w, radar_h),
-            pygame.Rect(16 + half_w + gap, radar_top, half_w, radar_h),
+        # Tři mapy vedle sebe: POLE 360° (okolí + rám pole) | PŮVODNÍ (SNAPSHOT) | AKTUAL. (ŽIVĚ)
+        gap = 6
+        third_w = (PANEL_W - 32 - 2 * gap) // 3
+        self.draw_field_overview_map(
+            pygame.Rect(16, radar_top, third_w, radar_h),
             st,
         )
+        self.draw_dual_static_maps(
+            pygame.Rect(16 + third_w + gap, radar_top, third_w, radar_h),
+            pygame.Rect(16 + 2 * (third_w + gap), radar_top, third_w, radar_h),
+            st,
+        )
+
+    def draw_field_overview_map(self, rect, st):
+        """Náhled detekce hrací plochy (jako field_viz.py): surové 360° body + rám napasovaného pole."""
+        pygame.draw.rect(self.scr, (14, 20, 26), rect, border_radius=8)
+        pygame.draw.rect(self.scr, (60, 82, 98), rect, 1, border_radius=8)
+
+        fi = st.get("field_info") if st else None
+        if fi and len(fi) >= 4:
+            fenv, flock, fconf, _ = fi
+            ename = FIELD_ENV_NAMES[fenv] if 0 <= fenv < len(FIELD_ENV_NAMES) else "?"
+            lcol = GREEN if flock else YELLOW
+            title = f"POLE 360° ({fconf}%)"
+            sub = f"{self.field_w_mm/1000:.2f}×{self.field_h_mm/1000:.2f}m {ename}"
+        else:
+            lcol = ACCENT
+            title = "POLE 360°"
+            sub = "čekám na ESP32"
+        self.scr.blit(self.f_s.render(title, True, lcol), (rect.left + 8, rect.top + 5))
+
+        inner = pygame.Rect(rect.left + 6, rect.top + 24, rect.width - 12, rect.height - 46)
+        pygame.draw.rect(self.scr, (12, 18, 22), inner, border_radius=4)
+        pygame.draw.rect(self.scr, (46, 62, 74), inner, 1, border_radius=4)
+
+        fraw = st.get("field_raw", []) if st else []
+        dists = sorted(math.hypot(float(fraw[i]), float(fraw[i + 1])) for i in range(0, len(fraw) - 1, 2))
+        p90 = dists[int(len(dists) * 0.90)] if dists else 2600.0
+        max_r = max(2500.0, max(self.field_w_mm, self.field_h_mm) * 0.82, min(4000.0, p90 * 1.12))
+
+        sc = min(inner.width - 10, inner.height - 10) / (2.0 * max_r)
+        cx, cy = inner.centerx, inner.centery + 8
+
+        def r2s(lx, ly):
+            return int(cx + lx * sc), int(cy - ly * sc)
+
+        # Mřížka po 1 m
+        for m in range(1, int(max_r // 1000) + 2):
+            rp = int(m * 1000.0 * sc)
+            if rp > 6 and rp < inner.width:
+                pygame.draw.circle(self.scr, (28, 40, 50), (cx, cy), rp, 1)
+        pygame.draw.line(self.scr, (28, 40, 50), (inner.left + 1, cy), (inner.right - 1, cy), 1)
+        pygame.draw.line(self.scr, (28, 40, 50), (cx, inner.top + 1), (cx, inner.bottom - 1), 1)
+
+        # Rám napasovaného pole převedený do souřadnic aktuálního robota
+        rob_x, rob_y, rob_h = st["robot"] if st else (self.field_w_mm * 0.5, 150.0, 0.0)
+        hr = math.radians(rob_h)
+        cs, sn = math.cos(hr), math.sin(hr)
+
+        def w2r(wx, wy):
+            dx, dy = wx - rob_x, wy - rob_y
+            return dx * cs - dy * sn, dx * sn + dy * cs
+
+        corners_w = [(0.0, 0.0), (self.field_w_mm, 0.0),
+                     (self.field_w_mm, self.field_h_mm), (0.0, self.field_h_mm)]
+        corners_s = [r2s(*w2r(wx, wy)) for wx, wy in corners_w]
+        self.scr.set_clip(inner)
+        pygame.draw.polygon(self.scr, (60, 220, 125), corners_s, 2)
+        pygame.draw.line(self.scr, ACCENT, corners_s[0], corners_s[1], 3)
+
+        # Surové 360° body: žluté uvnitř pole, šedofialové vně pole (odfiltrované okolí)
+        for i in range(0, len(fraw) - 1, 2):
+            lx, ly = float(fraw[i]), float(fraw[i + 1])
+            wx = rob_x + lx * cs + ly * sn
+            wy = rob_y - lx * sn + ly * cs
+            inside = (120.0 <= wx <= self.field_w_mm - 120.0 and 120.0 <= wy <= self.field_h_mm - 120.0)
+            col = YELLOW if inside else (155, 120, 175)
+            p = r2s(lx, ly)
+            pygame.draw.circle(self.scr, col, p, 2)
+
+        # Robot uprostřed
+        pygame.draw.circle(self.scr, ROBOT_C, (cx, cy), 5)
+        pygame.draw.circle(self.scr, WHITE, (cx, cy), 5, 1)
+        pygame.draw.line(self.scr, YELLOW, (cx, cy), (cx, cy - 11), 2)
+        self.scr.set_clip(None)
+
+        self.scr.blit(self.f_s.render(sub, True, DIM), (rect.left + 8, rect.bottom - 18))
 
     def _draw_one_static_map(self, rect, title, title_col, cands, walls, anchors,
                              loc_pose, raw_pts, bounds, empty_msg=None):
@@ -1403,11 +1508,11 @@ class SimViz:
             )
         else:
             self._draw_one_static_map(
-                rect_left, "PŮVODNÍ (čeká na SNAP)", DIM, [], [], [], (0.0, 0.0, 0.0), [], bounds, "Stiskni SNAPSHOT (S)"
+                rect_left, "PŮVODNÍ (čeká)", DIM, [], [], [], (0.0, 0.0, 0.0), [], bounds, "Stiskni SNAPSHOT (S)"
             )
 
         # Pravá mapa: živě aktualizovaná statická mapa z ESP32 + kotvy + aktuální body
-        r_title = f"AKTUAL. | {'KOTVY' if anc_locked else 'čeká'} {int(loc_conf*100)}% | {fps:.1f}Hz"
+        r_title = f"AKTUAL. {int(loc_conf*100)}% | {fps:.1f}Hz"
         self._draw_one_static_map(
             rect_right,
             r_title,
@@ -1454,6 +1559,7 @@ class SimViz:
         elif b.cmd:
             if b is self.btn_reset:
                 self.auto = False
+                self.free_loc = False
             self.send(b.cmd)
 
     def handle_click(self, pos, button):
@@ -1514,6 +1620,11 @@ class SimViz:
                     elif k == pygame.K_e:
                         self.send("SIM ROT 5")
                     elif k == pygame.K_l:
+                        self.free_loc = not self.free_loc
+                        if self.free_loc:
+                            self.auto = False
+                        self.send(f"SIM LIVE_LOC {1 if self.free_loc else 0}")
+                    elif k == pygame.K_z:
                         self.toggle_source()
                     elif k == pygame.K_b:
                         self.press(self.btn_real)

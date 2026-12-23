@@ -537,13 +537,13 @@ class InsideCandleExtractor:
         idxs: List[int],
         ref_angle: Optional[float] = None,
         want_perp: bool = True,
-        min_len: float = 125.0,
-        max_len: float = 365.0,
+        min_len: float = 110.0,
+        max_len: float = 490.0,
         min_pts: int = 4,
-        max_gap: float = 115.0,
+        max_gap: float = 150.0,
         max_rmse: float = 24.0,
     ) -> Optional[Tuple[LineSegment, List[int]]]:
-        """Najde nejlepší souvislou rovnou 30 cm stěnu v sadě bodů (RANSAC přes páry + PCA refit)."""
+        """Najde nejlepší souvislou rovnou stěnu v sadě bodů (RANSAC přes páry + PCA refit)."""
         n = len(idxs)
         if n < min_pts:
             return None
@@ -572,19 +572,18 @@ class InsideCandleExtractor:
 
                 ux, uy = dx / dist_ab, dy / dist_ab
                 nx, ny = -uy, ux
-                # Sesbírej inliery do 20 mm od přímky a seřaď je podél přímky (t)
+                # Sesbírej inliery do 22 mm od přímky a seřaď je podél přímky (t)
                 proj = []
                 for idx in idxs:
                     p = pts[idx]
                     vx, vy = p.x - pa.x, p.y - pa.y
-                    if abs(vx * nx + vy * ny) <= 20.0:
+                    if abs(vx * nx + vy * ny) <= 22.0:
                         proj.append((vx * ux + vy * uy, idx))
                 if len(proj) < min_pts:
                     continue
                 proj.sort(key=lambda item: item[0])
 
-                # Najdi nejdelší souvislý souřadnicový blok bez prázdné díry > 115 mm
-                # (aby čára nikdy nepropojila stěnu přes mezeru na svíčku!)
+                # Najdi nejdelší souvislý souřadnicový blok bez prázdné díry > max_gap
                 run_start = 0
                 for k in range(1, len(proj) + 1):
                     is_break = (k == len(proj)) or (proj[k][0] - proj[k - 1][0] > max_gap)
@@ -595,8 +594,8 @@ class InsideCandleExtractor:
                             continue
                         span = sub[-1][0] - sub[0][0]
                         if min_len <= span <= max_len:
-                            # Preferuj délku blízkou 300 mm a co nejvíc bodů
-                            len_bonus = 1.0 - min(1.0, abs(span - 295.0) / 280.0)
+                            # Preferuj délku blízkou 300–380 mm a co nejvíc bodů
+                            len_bonus = 1.0 - min(1.0, abs(span - 320.0) / 300.0)
                             sc = len(sub) * 12.0 + span * 0.14 + len_bonus * 35.0
                             if sc > best_score:
                                 best_score = sc
@@ -605,7 +604,7 @@ class InsideCandleExtractor:
         if not best_inliers:
             return None
         seg = pca_fit_segment(pts, best_inliers)
-        if seg is None or seg.rmse_mm > max_rmse or seg.length_mm < min_len or seg.length_mm > max_len + 20.0:
+        if seg is None or seg.rmse_mm > max_rmse or seg.length_mm < min_len or seg.length_mm > max_len + 25.0:
             return None
         return seg, best_inliers
 
@@ -718,7 +717,7 @@ class InsideCandleExtractor:
         for b in selected_boxes:
             tgt = self._extract_one_target(pts, b, fit)
             if tgt is not None:
-                c_lim = max(40.0, edge_min_mm - 30.0)
+                c_lim = 110.0 if not tgt.candle_seen else max(40.0, edge_min_mm - 30.0)
                 if (c_lim <= tgt.field_x <= fit.field_w_mm - c_lim
                         and c_lim <= tgt.field_y <= fit.field_h_mm - c_lim):
                     targets.append(tgt)
@@ -729,38 +728,68 @@ class InsideCandleExtractor:
             t.id = idx
         return selected_boxes, targets
 
+    @staticmethod
+    def _strip_wall_pts(pts: List[RawPoint], idxs: List[int], seg: LineSegment, perp_tol: float = 30.0, end_pad: float = 65.0) -> List[int]:
+        """Odebere všechny body patřící ke stěně včetně jejího těsného prodloužení (aby špička stěny nikdy nebyla svíčka)."""
+        dx, dy = seg.x2 - seg.x1, seg.y2 - seg.y1
+        ln = max(1.0, math.hypot(dx, dy))
+        ux, uy = dx / ln, dy / ln
+        out = []
+        for i in idxs:
+            vx, vy = pts[i].x - seg.x1, pts[i].y - seg.y1
+            t = vx * ux + vy * uy
+            d_perp = abs(vx * (-uy) + vy * ux)
+            if d_perp <= perp_tol and -end_pad <= t <= ln + end_pad:
+                continue
+            out.append(i)
+        return out
+
     def _extract_one_target(self, pts: List[RawPoint], box: PointCluster, fit: FieldFit) -> Optional[DetectedTarget]:
         rem = list(box.indices)
         found_walls: List[LineSegment] = []
 
-        # 1. stěna
-        w1 = self._fit_best_wall(pts, rem, ref_angle=None, min_len=130.0, max_len=365.0, min_pts=4)
+        # 1. stěna (povolíme až 490 mm pro delší testovací desky i odrazy na rozích!)
+        w1 = self._fit_best_wall(pts, rem, ref_angle=None, min_len=115.0, max_len=490.0, min_pts=4)
         if w1 is not None:
             seg1, _ = w1
             found_walls.append(seg1)
-            rem = [i for i in rem if point_to_seg_dist(pts[i].x, pts[i].y, seg1.x1, seg1.y1, seg1.x2, seg1.y2) > 26.0]
+            rem = self._strip_wall_pts(pts, rem, seg1, perp_tol=28.0, end_pad=55.0)
 
-            # 2. stěna (kolmá k 1. stěně -> L-roh)
+            # 2. stěna (kolmá k 1. stěně -> L-roh; min_pts=4 brání falešné stěně ze svíčky + 1 bodu!)
             w2 = self._fit_best_wall(pts, rem, ref_angle=seg1.angle_deg, want_perp=True,
-                                     min_len=115.0, max_len=365.0, min_pts=3)
+                                     min_len=110.0, max_len=490.0, min_pts=4)
             if w2 is not None:
                 seg2, _ = w2
-                # Musí se dotýkat rohu (aspoň jeden konec do 165 mm od 1. stěny)
+                # Musí se dotýkat rohu (aspoň jeden konec do 190 mm od 1. stěny)
                 d_corner = min(
                     point_to_seg_dist(seg2.x1, seg2.y1, seg1.x1, seg1.y1, seg1.x2, seg1.y2),
                     point_to_seg_dist(seg2.x2, seg2.y2, seg1.x1, seg1.y1, seg1.x2, seg1.y2),
                     point_to_seg_dist(seg1.x1, seg1.y1, seg2.x1, seg2.y1, seg2.x2, seg2.y2),
                     point_to_seg_dist(seg1.x2, seg1.y2, seg2.x1, seg2.y1, seg2.x2, seg2.y2),
                 )
-                if d_corner <= 165.0:
+                if d_corner <= 190.0:
+                    # Přicvakni oba blízké konce k přesnému průsečíku L-rohu, ať stěny hezky navazují
+                    inter = line_intersection(seg1.x1, seg1.y1, seg1.x2, seg1.y2,
+                                              seg2.x1, seg2.y1, seg2.x2, seg2.y2)
+                    if inter is not None:
+                        ix, iy = inter
+                        for s_cur in (seg1, seg2):
+                            d1 = math.hypot(s_cur.x1 - ix, s_cur.y1 - iy)
+                            d2 = math.hypot(s_cur.x2 - ix, s_cur.y2 - iy)
+                            if min(d1, d2) <= 150.0:
+                                if d1 <= d2:
+                                    s_cur.x1, s_cur.y1 = ix, iy
+                                else:
+                                    s_cur.x2, s_cur.y2 = ix, iy
+                                s_cur.length_mm = math.hypot(s_cur.x2 - s_cur.x1, s_cur.y2 - s_cur.y1)
                     found_walls.append(seg2)
-                    rem = [i for i in rem if point_to_seg_dist(pts[i].x, pts[i].y, seg2.x1, seg2.y1, seg2.x2, seg2.y2) > 26.0]
+                    rem = self._strip_wall_pts(pts, rem, seg2, perp_tol=28.0, end_pad=55.0)
 
-                    # 3. stěna (rovnoběžná s 1. nebo 2. stěnou ve vzdálenosti 220..370 mm -> U-box!)
+                    # 3. stěna (rovnoběžná s 1. nebo 2. stěnou ve vzdálenosti 210..420 mm -> U-box!)
                     for base_idx, mid_idx in ((0, 1), (1, 0)):
                         w3 = self._fit_best_wall(
                             pts, rem, ref_angle=found_walls[base_idx].angle_deg,
-                            want_perp=False, min_len=115.0, max_len=365.0, min_pts=3,
+                            want_perp=False, min_len=95.0, max_len=490.0, min_pts=3,
                         )
                         if w3 is not None:
                             seg3, _ = w3
@@ -772,12 +801,12 @@ class InsideCandleExtractor:
                                 point_to_seg_dist(seg3.x1, seg3.y1, sm.x1, sm.y1, sm.x2, sm.y2),
                                 point_to_seg_dist(seg3.x2, seg3.y2, sm.x1, sm.y1, sm.x2, sm.y2),
                             )
-                            if 210.0 <= d_par <= 380.0 and d_mid <= 165.0:
+                            if 210.0 <= d_par <= 420.0 and d_mid <= 190.0:
                                 found_walls.append(seg3)
-                                rem = [i for i in rem if point_to_seg_dist(pts[i].x, pts[i].y, seg3.x1, seg3.y1, seg3.x2, seg3.y2) > 26.0]
+                                rem = self._strip_wall_pts(pts, rem, seg3, perp_tol=28.0, end_pad=55.0)
                                 break
 
-        # Najdi nejhustší kompaktní shluk svíčky ve zbylých bodech `rem`
+        # Najdi nejhustší KOMPAKTNÍ a IZOLOVANÝ shluk svíčky ve zbylých bodech `rem`
         candle_seen = False
         cx, cy = box.cx, box.cy
         if not found_walls:
@@ -786,17 +815,54 @@ class InsideCandleExtractor:
             cy = sum(pts[i].y for i in box.indices) / len(box.indices)
             candle_seen = True
         else:
+            # Pro L-roh si předem spočteme vnitřní půlící vektor z průsečíku
+            l_corner_info = None
+            if len(found_walls) >= 2:
+                w0, w1s = found_walls[0], found_walls[1]
+                inter = line_intersection(w0.x1, w0.y1, w0.x2, w0.y2, w1s.x1, w1s.y1, w1s.x2, w1s.y2)
+                if inter is not None:
+                    ix, iy = inter
+                    mx0, my0 = 0.5 * (w0.x1 + w0.x2), 0.5 * (w0.y1 + w0.y2)
+                    mx1, my1 = 0.5 * (w1s.x1 + w1s.x2), 0.5 * (w1s.y1 + w1s.y2)
+                    v0x, v0y = mx0 - ix, my0 - iy
+                    v1x, v1y = mx1 - ix, my1 - iy
+                    l0, l1 = max(1.0, math.hypot(v0x, v0y)), max(1.0, math.hypot(v1x, v1y))
+                    bx, by = v0x / l0 + v1x / l1, v0y / l0 + v1y / l1
+                    bl = max(1.0, math.hypot(bx, by))
+                    l_corner_info = (ix, iy, bx / bl, by / bl)
+
             best_sub: List[int] = []
             for idx in rem:
                 p = pts[idx]
-                near = [j for j in rem if math.hypot(pts[j].x - p.x, pts[j].y - p.y) <= 65.0]
-                if len(near) > len(best_sub):
-                    # Ověř, že shluk není daleko mimo 260 mm od nejbližší stěny
-                    nx = sum(pts[j].x for j in near) / len(near)
-                    ny = sum(pts[j].y for j in near) / len(near)
-                    min_dw = min(point_to_seg_dist(nx, ny, w.x1, w.y1, w.x2, w.y2) for w in found_walls)
-                    if 55.0 <= min_dw <= 255.0:
-                        best_sub = near
+                near = [j for j in rem if math.hypot(pts[j].x - p.x, pts[j].y - p.y) <= 60.0]
+                if len(near) <= len(best_sub):
+                    continue
+                nx = sum(pts[j].x for j in near) / len(near)
+                ny = sum(pts[j].y for j in near) / len(near)
+                # Ochrana proti zbytkům nezdetekované stěny: skutečná svíčka má průměr ~50 mm,
+                # takže její 120mm okolí v `rem` nesmí tvořit protáhlou čáru (> 120 mm)!
+                wide = [j for j in rem if math.hypot(pts[j].x - nx, pts[j].y - ny) <= 120.0]
+                wxs = [pts[j].x for j in wide]
+                wys = [pts[j].y for j in wide]
+                if math.hypot(max(wxs) - min(wxs), max(wys) - min(wys)) > 125.0:
+                    continue
+                # Svíčka nesmí sedět na stěně (min 72 mm od všech stěn a ne na prodloužení přímky stěny!)
+                min_dw = min(point_to_seg_dist(nx, ny, w.x1, w.y1, w.x2, w.y2) for w in found_walls)
+                if not (72.0 <= min_dw <= 265.0):
+                    continue
+                on_line_ext = False
+                for w in found_walls:
+                    if point_to_line_dist(nx, ny, w.x1, w.y1, w.x2, w.y2) < 42.0:
+                        on_line_ext = True
+                        break
+                if on_line_ext:
+                    continue
+                if l_corner_info is not None:
+                    ix, iy, bdx, bdy = l_corner_info
+                    if (nx - ix) * bdx + (ny - iy) * bdy < 40.0:
+                        continue
+                best_sub = near
+
             if len(best_sub) >= 2:
                 cx = sum(pts[j].x for j in best_sub) / len(best_sub)
                 cy = sum(pts[j].y for j in best_sub) / len(best_sub)
@@ -812,20 +878,21 @@ class InsideCandleExtractor:
                     # Strana směrem od robota (pokud robot vidí líc desky, svíčka je za ní)
                     if nx * mx0 + ny * my0 < 0.0:
                         nx, ny = -nx, -ny
-                    cx, cy = mx0 + nx * 150.0, my0 + ny * 150.0
-                else:
-                    w1s = found_walls[1]
-                    inter = line_intersection(w0.x1, w0.y1, w0.x2, w0.y2, w1s.x1, w1s.y1, w1s.x2, w1s.y2)
-                    if inter is not None:
-                        ix, iy = inter
-                        mx1, my1 = 0.5 * (w1s.x1 + w1s.x2), 0.5 * (w1s.y1 + w1s.y2)
-                        v0x, v0y = mx0 - ix, my0 - iy
-                        v1x, v1y = mx1 - ix, my1 - iy
-                        l0 = max(1.0, math.hypot(v0x, v0y))
-                        l1 = max(1.0, math.hypot(v1x, v1y))
-                        bx, by = v0x / l0 + v1x / l1, v0y / l0 + v1y / l1
-                        bl = max(1.0, math.hypot(bx, by))
-                        cx, cy = ix + (bx / bl) * 210.0, iy + (by / bl) * 210.0
+                    cx_a, cy_a = mx0 + nx * 150.0, my0 + ny * 150.0
+                    cx_b, cy_b = mx0 - nx * 150.0, my0 - ny * 150.0
+                    fx_a, fy_a = robot_to_field(fit, cx_a, cy_a)
+                    fx_b, fy_b = robot_to_field(fit, cx_b, cy_b)
+                    m_a = min(fx_a, fit.field_w_mm - fx_a, fy_a, fit.field_h_mm - fy_a)
+                    m_b = min(fx_b, fit.field_w_mm - fx_b, fy_b, fit.field_h_mm - fy_b)
+                    # Pokud by odhad za stěnou vylezl z pole (a nájezdová šipka by byla mimo pole),
+                    # ale opačná strana je hluboko uvnitř pole, zvol vnitřní stranu!
+                    if m_a < 180.0 and m_b > m_a + 120.0:
+                        cx, cy = cx_b, cy_b
+                    else:
+                        cx, cy = cx_a, cy_a
+                elif l_corner_info is not None:
+                    ix, iy, bdx, bdy = l_corner_info
+                    cx, cy = ix + bdx * 210.0, iy + bdy * 210.0
 
         # Výpočet bezpečného směru nájezdu (od svíčky ven k waypointu 38 cm)
         ax, ay = self._compute_open_dir(cx, cy, found_walls)
@@ -1904,9 +1971,12 @@ class FieldDetector:
                             + long_sides * 240.0
                         )
                         candle_score = len(valid_candles) * 760.0 + (min_c_margin * 0.70 if valid_candles else 0.0)
+                        area_m2 = (eff_w * eff_h) * 1e-6
+                        ratio = max(eff_w, eff_h) / max(1.0, min(eff_w, eff_h))
+                        ratio_pen = abs(ratio - (MAX_COMP_LONG_MM / MAX_COMP_SHORT_MM)) * 140.0
                         dw_ex = max(0.0, abs(eff_w - nom_w) - 180.0)
                         dh_ex = max(0.0, abs(eff_h - nom_h) - 180.0)
-                        size_pen = 0.30 * (dw_ex + dh_ex) + 0.04 * (abs(eff_w - nom_w) + abs(eff_h - nom_h))
+                        size_pen = 0.24 * (dw_ex + dh_ex) + ratio_pen
 
                         sy_rob = -y_min
                         rx_rob = -x_min
@@ -1917,6 +1987,7 @@ class FieldDetector:
                             perim_score
                             + candle_score
                             + dom_bonus
+                            + area_m2 * 60.0
                             - deep_bad * 72.0
                             - edge_bump * 44.0
                             - occluded * 850.0

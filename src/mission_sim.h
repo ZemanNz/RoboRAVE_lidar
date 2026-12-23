@@ -155,9 +155,37 @@ public:
     void begin() {
         _mode = Mode::MANUAL;
         loadDemoCandles();
-        place(FIELD_W_MM * 0.5f, 0.0f);
+        place(_fieldW * 0.5f, 0.0f);
         logf("Simulátor připraven (MANUÁL, 4 svíčky se stěnami). Klikni DALŠÍ KROK.");
     }
+
+    // ---------- Sjednocená detekce hrací plochy (z FieldDetector na ESP32) ----------
+    void setDetectedField(float wMm, float hMm, float startX, float startY, float startH,
+                          uint8_t envType, float conf, bool locked) {
+        if (wMm < 1000.0f || hMm < 1000.0f) return;
+        _fieldW = wMm;
+        _fieldH = hMm;
+        _fieldStartX = startX;
+        _fieldStartY = startY;
+        _fieldStartH = norm360(startH);
+        _fieldEnv = envType;
+        _fieldConf = conf;
+        _fieldLocked = locked;
+        _hasDetectedField = true;
+    }
+
+    void resetDetectedField() {
+        _fieldW = FIELD_W_MM;
+        _fieldH = FIELD_H_MM;
+        _fieldEnv = 0;
+        _fieldConf = 0.0f;
+        _fieldLocked = false;
+        _hasDetectedField = false;
+    }
+
+    float getFieldW() const { return _fieldW; }
+    float getFieldH() const { return _fieldH; }
+    void  getCurrentPose(float& x, float& y, float& h) const { x = _pose.x; y = _pose.y; h = _pose.h; }
 
     // ---------- Data z LiDARu (souřadnice robota pro mini-radar) ----------
     void setLiveTargets(const TargetDetail* t, int n, float fps, uint32_t scans) {
@@ -215,8 +243,8 @@ public:
         if (cmd == CMD_JED_MM && _scale > 0.05f) {
             float worldMm = realDistMm / _scale;
             float hr = _pose.h * (float)M_PI / 180.0f;
-            _pose.x = constrain(_poseBeforeAction.x + sinf(hr) * worldMm, 30.0f, FIELD_W_MM - 30.0f);
-            _pose.y = constrain(_poseBeforeAction.y + cosf(hr) * worldMm, 30.0f, FIELD_H_MM - 30.0f);
+            _pose.x = constrain(_poseBeforeAction.x + sinf(hr) * worldMm, 30.0f, _fieldW - 30.0f);
+            _pose.y = constrain(_poseBeforeAction.y + cosf(hr) * worldMm, 30.0f, _fieldH - 30.0f);
         }
         _dirty = true;
     }
@@ -228,8 +256,8 @@ public:
         if (_scale > 0.05f) {
             float worldMm = realDistMm / _scale;
             float hr = _pose.h * (float)M_PI / 180.0f;
-            _pose.x = constrain(_pose.x + sinf(hr) * worldMm, 30.0f, FIELD_W_MM - 30.0f);
-            _pose.y = constrain(_pose.y + cosf(hr) * worldMm, 30.0f, FIELD_H_MM - 30.0f);
+            _pose.x = constrain(_pose.x + sinf(hr) * worldMm, 30.0f, _fieldW - 30.0f);
+            _pose.y = constrain(_pose.y + cosf(hr) * worldMm, 30.0f, _fieldH - 30.0f);
         }
         _dirty = true;
     }
@@ -392,7 +420,8 @@ public:
     }
 
     // Aktualizace pozice robota (z kotev) + zpřesnění stěn/svíček a přidání nově objevených cílů za jízdy
-    void syncFromStaticMap(bool hasAnchorPose, float locX, float locY, float locDeg, int kMatched, float errMm) {
+    void syncFromStaticMap(bool hasAnchorPose, float locX, float locY, float locDeg, int kMatched, float errMm,
+                           bool allowLargeJump = false) {
         if (_mode != Mode::LIDAR) return;
 
         if (hasAnchorPose) {
@@ -402,9 +431,10 @@ public:
 
             float dPos = hypotf(wx - _pose.x, wy - _pose.y);
             float dAng = fabsf(angleDiff(wh, _pose.h));
-            if (dPos <= 650.0f && dAng <= 28.0f && (dPos >= 15.0f || dAng >= 1.5f)) {
-                _pose.x = constrain(wx, 30.0f, FIELD_W_MM - 30.0f);
-                _pose.y = constrain(wy, 30.0f, FIELD_H_MM - 30.0f);
+            bool okRange = allowLargeJump ? true : (dPos <= 650.0f && dAng <= 28.0f);
+            if (okRange && (dPos >= 15.0f || dAng >= 1.5f)) {
+                _pose.x = constrain(wx, 30.0f, _fieldW - 30.0f);
+                _pose.y = constrain(wy, 30.0f, _fieldH - 30.0f);
                 _pose.h = wh;
                 if (dPos >= 40.0f || dAng >= 3.5f) {
                     logf("KOTVY (%d cíle, chyba %.0f mm): pozice srovnána o %.0f mm / %.1f°.",
@@ -450,16 +480,16 @@ public:
                 bool typeChanged = (wc.type != (int)st.type);
                 float posShift = hypotf(wc.x - cx, wc.y - cy);
                 float wpShift = wc.fixedWp ? hypotf(wc.wpx - wpx, wc.wpy - wpy) : 0.0f;
-                wc.x = constrain(cx, 50.0f, FIELD_W_MM - 50.0f);
-                wc.y = constrain(cy, 50.0f, FIELD_H_MM - 50.0f);
+                wc.x = constrain(cx, 50.0f, _fieldW - 50.0f);
+                wc.y = constrain(cy, 50.0f, _fieldH - 50.0f);
                 wc.type = st.type;
                 if (st.type != TARGET_SOLO) {
                     // Vynucení plného poloměru 380 mm po otevřeném směru (aby se waypoint nikdy nevtáhl dovnitř kruhu!)
                     float dirDeg = bearingDeg(cx, cy, wpx, wpy);
                     float dirRad = dirDeg * (float)M_PI / 180.0f;
                     wc.wallDeg = dirDeg;
-                    wc.wpx = constrain(wc.x + sinf(dirRad) * WAYPOINT_DIST_MM, 60.0f, FIELD_W_MM - 60.0f);
-                    wc.wpy = constrain(wc.y + cosf(dirRad) * WAYPOINT_DIST_MM, 60.0f, FIELD_H_MM - 60.0f);
+                    wc.wpx = constrain(wc.x + sinf(dirRad) * WAYPOINT_DIST_MM, 60.0f, _fieldW - 60.0f);
+                    wc.wpy = constrain(wc.y + cosf(dirRad) * WAYPOINT_DIST_MM, 60.0f, _fieldH - 60.0f);
                     wc.fixedWp = true;
                 } else {
                     wc.fixedWp = false;
@@ -473,8 +503,8 @@ public:
                     _dirty = true;
                 }
             } else if (_candleCount < MAX_CANDLES) {
-                bool strictlyOut = (cx < 40.0f || cx > FIELD_W_MM - 40.0f ||
-                                    cy < 40.0f || cy > FIELD_H_MM - 40.0f);
+                bool strictlyOut = (cx < 40.0f || cx > _fieldW - 40.0f ||
+                                    cy < 40.0f || cy > _fieldH - 40.0f);
                 if (strictlyOut && !triedRefit && _staticCount >= 2) {
                     triedRefit = true;
                     if (tryRefitFieldForAllTargets()) {
@@ -485,12 +515,12 @@ public:
                 }
 
                 // Rezerva +-250 mm pro 4. svíčku po případném refitu
-                bool inField = (cx >= -250.0f && cx <= FIELD_W_MM + 250.0f &&
-                                cy >= 30.0f   && cy <= FIELD_H_MM + 250.0f);
-                float ccx = constrain(cx, 70.0f, FIELD_W_MM - 70.0f);
-                float ccy = constrain(cy, 70.0f, FIELD_H_MM - 70.0f);
-                float cwpx = constrain(wpx + (ccx - cx), 40.0f, FIELD_W_MM - 40.0f);
-                float cwpy = constrain(wpy + (ccy - cy), 40.0f, FIELD_H_MM - 40.0f);
+                bool inField = (cx >= -250.0f && cx <= _fieldW + 250.0f &&
+                                cy >= 30.0f   && cy <= _fieldH + 250.0f);
+                float ccx = constrain(cx, 70.0f, _fieldW - 70.0f);
+                float ccy = constrain(cy, 70.0f, _fieldH - 70.0f);
+                float cwpx = constrain(wpx + (ccx - cx), 40.0f, _fieldW - 40.0f);
+                float cwpy = constrain(wpy + (ccy - cy), 40.0f, _fieldH - 40.0f);
 
                 bool tooClose = false;
                 int closeId = -1;
@@ -534,6 +564,24 @@ public:
         outRx = dx * c - dy * s;
         outRy = dx * s + dy * c;
         outDeg = norm360(_pose.h - _start.h);
+    }
+
+    // Surové 360° body celého okolí (včetně zdí, bot, diváků) pro náhledovou mapu pole v sim_viz.py
+    void setFieldRawPreview(const LidarPoint* pts, int count, float minRangeMm = 130.0f, uint8_t minInt = 15) {
+        _frawCount = 0;
+        int validTotal = 0;
+        for (int i = 0; i < count; i++) {
+            if (pts[i].dist_mm >= minRangeMm && pts[i].intensity >= minInt) validTotal++;
+        }
+        int step = (validTotal > SIM_WIFI_MAX_FRAW) ? (validTotal + SIM_WIFI_MAX_FRAW - 1) / SIM_WIFI_MAX_FRAW : 1;
+        int seen = 0;
+        for (int i = 0; i < count && _frawCount < SIM_WIFI_MAX_FRAW; i++) {
+            if (pts[i].dist_mm < minRangeMm || pts[i].intensity < minInt) continue;
+            if ((seen++ % step) != 0) continue;
+            _frawX[_frawCount] = (int16_t)lroundf(pts[i].x);
+            _frawY[_frawCount] = (int16_t)lroundf(pts[i].y);
+            _frawCount++;
+        }
     }
 
     // Náhled surových bodů pro mini-radar vlevo dole v sim_viz.py (souřadnice robota)
@@ -738,6 +786,19 @@ public:
             p.rawXY[i * 2 + 1] = _rawY[i];
         }
 
+        p.fieldW         = (uint16_t)lroundf(_fieldW);
+        p.fieldH         = (uint16_t)lroundf(_fieldH);
+        p.fieldThetaCdeg = (int16_t)lroundf(-_fieldStartH * 100.0f);
+        p.fieldEnv       = _fieldEnv;
+        p.fieldLocked    = _fieldLocked ? 1 : 0;
+        p.fieldConfPct   = (uint8_t)constrain((int)lroundf(_fieldConf * 100.0f), 0, 100);
+        int frc = (_frawCount < SIM_WIFI_MAX_FRAW) ? _frawCount : SIM_WIFI_MAX_FRAW;
+        p.fieldRawCount  = (uint8_t)frc;
+        for (int i = 0; i < frc; i++) {
+            p.fieldRawXY[i * 2]     = _frawX[i];
+            p.fieldRawXY[i * 2 + 1] = _frawY[i];
+        }
+
         strncpy(p.lastCmd, _lastCmd, sizeof(p.lastCmd) - 1);
         strncpy(p.lastLog, _lastLogLine, sizeof(p.lastLog) - 1);
     }
@@ -760,6 +821,15 @@ public:
 private:
     Mode  _mode = Mode::MANUAL;
     State _state = State::READY;
+    float _fieldW = FIELD_W_MM;
+    float _fieldH = FIELD_H_MM;
+    float _fieldStartX = FIELD_W_MM * 0.5f;
+    float _fieldStartY = START_EDGE_MM;
+    float _fieldStartH = 0.0f;
+    uint8_t _fieldEnv = 0;
+    float _fieldConf = 0.0f;
+    bool  _fieldLocked = false;
+    bool  _hasDetectedField = false;
     Pose  _pose {1200.0f, START_EDGE_MM, 0.0f};
     Pose  _poseBeforeAction {1200.0f, START_EDGE_MM, 0.0f};
     Pose  _start {1200.0f, START_EDGE_MM, 0.0f};
@@ -789,6 +859,9 @@ private:
     int16_t _rawX[72];
     int16_t _rawY[72];
     int     _rawPreviewCount = 0;
+    int16_t _frawX[SIM_WIFI_MAX_FRAW] = {0};
+    int16_t _frawY[SIM_WIFI_MAX_FRAW] = {0};
+    int     _frawCount = 0;
     float   _rawRangeMm      = 2800.0f;
     bool    _rawFovLimited   = true;
     float   _rawAngleOffset  = 180.0f;
@@ -927,8 +1000,8 @@ private:
         if (_mode != Mode::MANUAL) { logf("Svíčky lze přidávat jen v režimu MANUÁL."); return; }
         if (_candleCount >= MAX_CANDLES) { logf("Maximum jsou 4 svíčky."); return; }
         _wallsFromLidar = false;
-        x = constrain(x, 0.0f, FIELD_W_MM);
-        y = constrain(y, 0.0f, FIELD_H_MM);
+        x = constrain(x, 0.0f, _fieldW);
+        y = constrain(y, 0.0f, _fieldH);
         type = constrain(type, 0, 2);
         addCandleRaw(x, y, type, wallDeg, type != TARGET_SOLO, 0, 0);
         rebuildManualWalls();
@@ -1030,11 +1103,11 @@ private:
                     // Spodní hrana (y = START_EDGE_MM), posouváme x tak, aby soustava byla uprostřed pole
                     sy = START_EDGE_MM;
                     float lo = START_EDGE_MM;
-                    float hi = FIELD_W_MM - START_EDGE_MM;
+                    float hi = _fieldW - START_EDGE_MM;
                     // Rozsah sx, při kterém se vejde X s rezervou MARGIN
                     float fitLo = MARGIN - minX;
-                    float fitHi = (FIELD_W_MM - MARGIN) - maxX;
-                    float targetX = 0.5f * (FIELD_W_MM - (minX + maxX));
+                    float fitHi = (_fieldW - MARGIN) - maxX;
+                    float targetX = 0.5f * (_fieldW - (minX + maxX));
                     if (fitLo <= fitHi) {
                         sx = constrain(targetX, fmaxf(lo, fitLo), fminf(hi, fitHi));
                     } else {
@@ -1044,10 +1117,10 @@ private:
                     // Levá hrana (x = START_EDGE_MM), posouváme y tak, aby soustava byla uprostřed pole
                     sx = START_EDGE_MM;
                     float lo = START_EDGE_MM;
-                    float hi = FIELD_H_MM - START_EDGE_MM;
+                    float hi = _fieldH - START_EDGE_MM;
                     float fitLo = MARGIN - minY;
-                    float fitHi = (FIELD_H_MM - MARGIN) - maxY;
-                    float targetY = 0.5f * (FIELD_H_MM - (minY + maxY));
+                    float fitHi = (_fieldH - MARGIN) - maxY;
+                    float targetY = 0.5f * (_fieldH - (minY + maxY));
                     if (fitLo <= fitHi) {
                         sy = constrain(targetY, fmaxf(lo, fitLo), fminf(hi, fitHi));
                     } else {
@@ -1056,9 +1129,9 @@ private:
                 }
 
                 float mLeft   = sx + minX;
-                float mRight  = FIELD_W_MM - (sx + maxX);
+                float mRight  = _fieldW - (sx + maxX);
                 float mBottom = sy + minY;
-                float mTop    = FIELD_H_MM - (sy + maxY);
+                float mTop    = _fieldH - (sy + maxY);
                 float minMargin = fminf(fminf(mLeft, mRight), fminf(mBottom, mTop));
 
                 // Preferuj řešení, které se celé vejde do pole (minMargin >= 0) s co menším natočením |dh|
@@ -1097,8 +1170,8 @@ private:
         for (int i = 0; i < _staticCount; i++) {
             float wx, wy;
             robotToWorld(oldStart, _staticMapTargets[i].candle_x, _staticMapTargets[i].candle_y, wx, wy);
-            curMargin = fminf(curMargin, fminf(wx, FIELD_W_MM - wx));
-            curMargin = fminf(curMargin, fminf(wy, FIELD_H_MM - wy));
+            curMargin = fminf(curMargin, fminf(wx, _fieldW - wx));
+            curMargin = fminf(curMargin, fminf(wy, _fieldH - wy));
         }
 
         float newMargin = -1e9f;
@@ -1123,19 +1196,19 @@ private:
         };
 
         remapPt(_pose.x, _pose.y);
-        _pose.x = constrain(_pose.x, 30.0f, FIELD_W_MM - 30.0f);
-        _pose.y = constrain(_pose.y, 30.0f, FIELD_H_MM - 30.0f);
+        _pose.x = constrain(_pose.x, 30.0f, _fieldW - 30.0f);
+        _pose.y = constrain(_pose.y, 30.0f, _fieldH - 30.0f);
         _pose.h = norm360(_pose.h + dH);
 
         for (int i = 0; i < _candleCount; i++) {
             remapPt(_candles[i].x, _candles[i].y);
-            _candles[i].x = constrain(_candles[i].x, 50.0f, FIELD_W_MM - 50.0f);
-            _candles[i].y = constrain(_candles[i].y, 50.0f, FIELD_H_MM - 50.0f);
+            _candles[i].x = constrain(_candles[i].x, 50.0f, _fieldW - 50.0f);
+            _candles[i].y = constrain(_candles[i].y, 50.0f, _fieldH - 50.0f);
             _candles[i].wallDeg = norm360(_candles[i].wallDeg + dH);
             if (_candles[i].fixedWp) {
                 remapPt(_candles[i].wpx, _candles[i].wpy);
-                _candles[i].wpx = constrain(_candles[i].wpx, 40.0f, FIELD_W_MM - 40.0f);
-                _candles[i].wpy = constrain(_candles[i].wpy, 40.0f, FIELD_H_MM - 40.0f);
+                _candles[i].wpx = constrain(_candles[i].wpx, 40.0f, _fieldW - 40.0f);
+                _candles[i].wpy = constrain(_candles[i].wpy, 40.0f, _fieldH - 40.0f);
             }
         }
         for (int w = 0; w < _wallCount; w++) {
@@ -1168,10 +1241,19 @@ private:
             return;
         }
 
-        // Automaticky určí hranu (2.4 m vs 3.5 m), pozici a natočení tak, aby se vše vešlo do hřiště
-        float minMargin = 0.0f;
-        bool longWall = false;
-        autoFitStartFromTargets(src, srcCount, minMargin, longWall);
+        // Pokud máme zamčené pole z FieldDetectoru, použijeme přesnou polohu robota i rozměr pole!
+        if (_hasDetectedField && _fieldLocked) {
+            _start.x = constrain(_fieldStartX, 30.0f, _fieldW - 30.0f);
+            _start.y = constrain(_fieldStartY, 30.0f, _fieldH - 30.0f);
+            _start.h = _fieldStartH;
+            _pose = _start;
+        } else {
+            // Záložní odhad hrany (2.4 m vs 3.5 m), pokud pole ještě není zamčeno
+            float minMargin = 0.0f;
+            bool longWall = false;
+            autoFitStartFromTargets(src, srcCount, minMargin, longWall);
+            (void)minMargin; (void)longWall;
+        }
 
         _wallsFromLidar = true;
         _candleCount = 0;
@@ -1193,9 +1275,12 @@ private:
             }
         }
         resetMission();
-        logf("AUTO-FIT: %s stěna, start (%.0f, %.0f) mm, úhel %.0f° (rezerva %.0f mm).",
-             longWall ? "delší (3.5 m)" : "kratší (2.4 m)",
-             _start.x, _start.y, _start.h, minMargin);
+        logf("POLE %s: %.2f×%.2f m, start (%.0f, %.0f) mm, úhel %.0f° (%s, %.0f%%).",
+             _fieldLocked ? "ZAMČENO" : "AUTO-FIT",
+             _fieldW * 0.001f, _fieldH * 0.001f,
+             _start.x, _start.y, _start.h,
+             _fieldEnv == 2 ? "MÍSTNOST" : (_fieldEnv == 3 ? "OBÁLKA/BOTY" : "VOLNO"),
+             _fieldConf * 100.0f);
         logf("SNAPSHOT ze statické mapy: %d svíček, %d stěn | kotvy %s (%d párů, skenů %lu).",
              _candleCount, _wallCount,
              _anchorsLocked ? "ZAMČENY" : "čekají",
@@ -1204,15 +1289,15 @@ private:
 
     // ---------- Startovní pozice ----------
     void place(float x, float y) {
-        float dl = x, dr = FIELD_W_MM - x, db = y, dt = FIELD_H_MM - y;
+        float dl = x, dr = _fieldW - x, db = y, dt = _fieldH - y;
         float m = fminf(fminf(dl, dr), fminf(db, dt));
-        x = constrain(x, START_EDGE_MM, FIELD_W_MM - START_EDGE_MM);
-        y = constrain(y, START_EDGE_MM, FIELD_H_MM - START_EDGE_MM);
+        x = constrain(x, START_EDGE_MM, _fieldW - START_EDGE_MM);
+        y = constrain(y, START_EDGE_MM, _fieldH - START_EDGE_MM);
         float h;
         if (m == db)      { y = START_EDGE_MM;               h = 0.0f;   }
-        else if (m == dt) { y = FIELD_H_MM - START_EDGE_MM;  h = 180.0f; }
+        else if (m == dt) { y = _fieldH - START_EDGE_MM;  h = 180.0f; }
         else if (m == dl) { x = START_EDGE_MM;               h = 90.0f;  }
-        else              { x = FIELD_W_MM - START_EDGE_MM;  h = 270.0f; }
+        else              { x = _fieldW - START_EDGE_MM;  h = 270.0f; }
         _start = {x, y, h};
         if (_candleCount > 0) aimStartSilent();
         resetMission();
@@ -1332,8 +1417,8 @@ private:
         float bestLen = 1e9f;
         bool found = false;
         auto tryCand = [&](float cx, float cy) {
-            if (cx < ROBOT_RADIUS_MM || cx > FIELD_W_MM - ROBOT_RADIUS_MM ||
-                cy < ROBOT_RADIUS_MM || cy > FIELD_H_MM - ROBOT_RADIUS_MM) return;
+            if (cx < ROBOT_RADIUS_MM || cx > _fieldW - ROBOT_RADIUS_MM ||
+                cy < ROBOT_RADIUS_MM || cy > _fieldH - ROBOT_RADIUS_MM) return;
             if (!segmentClear(_pose.x, _pose.y, cx, cy, -1)) return;
             if (!segmentClear(cx, cy, wx, wy, targetIdx)) return;
             float len = hypotf(cx - _pose.x, cy - _pose.y) + hypotf(wx - cx, wy - cy);
@@ -1651,7 +1736,7 @@ private:
                  "],\"sm_pose\":[%.0f,%.0f,%.1f,%d,%d,%.2f],\"lrange\":%.0f,\"lfov\":%d,\"loff\":%.0f,\"fps\":%.1f,\"scans\":%lu,\"field\":[%.0f,%.0f],\"real\":%d,\"scale\":%.2f,\"rbcx\":%d,\"rgyro\":%d,\"ryaw\":%.1f,\"rdist\":%.0f}",
                  _locX, _locY, _locDeg, _anchorsLocked ? 1 : 0, _anchorPairs, _locConf,
                  _rawRangeMm, _rawFovLimited ? 180 : 360, _rawAngleOffset,
-                 _lidarFps, (unsigned long)_lidarScans, FIELD_W_MM, FIELD_H_MM,
+                 _lidarFps, (unsigned long)_lidarScans, _fieldW, _fieldH,
                  _realEnabled ? 1 : 0, _scale, _rbcxOk ? 1 : 0, _rbcxGyroOk ? 1 : 0, _rbcxYaw, _rbcxDist);
         out.println(buf);
     }

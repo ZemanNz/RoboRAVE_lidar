@@ -5,6 +5,7 @@
 #include "d200_driver.h"
 #include "filter_pipeline.h"
 #include "detector.h"
+#include "field_detector.h"
 #include "field_localizer.h"
 #include "comm_protocol.h"
 #include "mission_sim.h"
@@ -83,7 +84,7 @@ public:
 
 private:
     Stream* _target = nullptr;
-    uint8_t _buf[8192];
+    uint8_t _buf[4096];
     size_t  _len = 0;
 };
 
@@ -112,7 +113,7 @@ Sim::MissionSim sim;
 // Výchozí nastavení pro náš robot a větší hřiště (2,8 m)
 FilterConfig config = {
     .min_range_mm       = 130.0f,   // mrtvá zóna D200
-    .max_range_mm       = 2800.0f,  // výchozí rozsah 2,8 m
+    .max_range_mm       = 4200.0f,  // plný dosah pro 3.5×2.4 m pole (okolí ořezává FieldDetector)
     .min_intensity      = 15,
     .fov_limited        = true,     // na startu jen předních 180° (v poli automaticky 360°)
     .fov_angle_deg      = 180.0f,
@@ -128,9 +129,10 @@ static BoundingBox      staticBoxes[MAX_DETECTED_BOXES];
 static TargetDetail     staticTargets[MAX_DETECTED_BOXES];
 static TargetDetail     confirmedMapTargets[MAX_DETECTED_BOXES];
 static int              staticRoute[MAX_DETECTED_BOXES];
-static StaticMapTracker staticMap;
-static RobotLocalizer   fieldLoc;
-static GlobalFieldMap   fieldMap;
+static StaticMapTracker   staticMap;
+static RobotLocalizer     fieldLoc;
+static GlobalFieldMap     fieldMap;
+static fd::FieldDetector* fieldDet = nullptr;
 
 static void aktualizujStatickouMapuVSim(int confirmedCount) {
     float ax[MAX_DETECTED_BOXES] = {0}, ay[MAX_DETECTED_BOXES] = {0};
@@ -194,6 +196,7 @@ static int pripravLokalniBany(float* outLx, float* outLy) {
 static bool simMode = true;      // výchozí sim_viz.py (lidar_viz.py po připojení pošle "VIZ")
 static bool autoFov = true;      // na startu 180°, po vyjetí do pole automaticky 360°
 static bool gyroZeroed = false;  // true po vynulování gyra RBCX na startovní úhel 0.0°
+static bool freeLocMode = false; // klávesa L: volný pohyb robotem rukou + živá lokalizace podle kotev
 
 // ---- Komunikace s RBCX (dvě jednoduché struktury) ----
 static StavPacket stav;
@@ -394,9 +397,9 @@ static bool cekejNaPauzu(uint32_t ms) {
     return true;
 }
 
-// Po zastavení motorů vyčistí starou lokální staticMap a nasbírá 6 čistých 360° klidových skenů,
-// takže i v režimu AUTO: ZAP je mapa i plán okamžitě aktualizovaný před dalším krokem.
-static void obnovMapuPoZastaveni() {
+// Po zastavení motorů vyčistí starou lokální staticMap a nasbírá dostatek čistých 360° klidových skenů
+// (s maskováním vně zamčeného pole!), takže se nová svíčka i 2. stěna (L-roh) okamžitě propíší do plánu.
+static void obnovMapuPoZastaveni(int targetScans = 9, uint32_t timeoutMs = 2000) {
     if (sim.getScale() < 0.95f) return;
 
     staticMap.reset();
@@ -405,15 +408,23 @@ static void obnovMapuPoZastaveni() {
     uint32_t t0 = millis();
     if (lidar.hasNewScan()) lidar.getCompletedScan(scanPoints, MAX_LIDAR_POINTS);
 
-    while (fresh < 6 && millis() - t0 < 1400) {
+    while (fresh < targetScans && millis() - t0 < timeoutMs) {
         lidar.update(config);
         aktualizujStavRbcx();
         if (lidar.hasNewScan()) {
             lastRaw = lidar.getCompletedScan(scanPoints, MAX_LIDAR_POINTS);
+            // Ulož surový 360° náhled okolí pro mapu POLE 360° v sim_viz.py
+            sim.setFieldRawPreview(scanPoints, lastRaw, config.min_range_mm, config.min_intensity);
             int valid = 0, bCnt = 0, sCnt = 0, tCnt = 0, rCnt = 0;
             float banLx[8], banLy[8];
             int banCnt = pripravLokalniBany(banLx, banLy);
             FilterPipeline::apply(scanPoints, lastRaw, config, valid);
+            // DŮLEŽITÉ: stejná maska vnějšího okolí jako v loop() — jinak by rescan znovu viděl zdi/boty!
+            if (fieldDet && (fieldDet->isLocked() || fieldDet->lastFit().valid)) {
+                float curFx = 0.0f, curFy = 0.0f, curFh = 0.0f;
+                sim.getCurrentPose(curFx, curFy, curFh);
+                valid = fieldDet->maskOutsidePoints(scanPoints, lastRaw, curFx, curFy, curFh);
+            }
             BoxDetector::process(scanPoints, lastRaw, detectedBoxes, bCnt, 190.0f, 3, 3.2f, banLx, banLy, banCnt);
             staticMap.update(scanPoints, lastRaw, detectedBoxes, bCnt);
             staticMap.getStaticBoxes(staticBoxes, sCnt, 3);
@@ -485,9 +496,10 @@ static void vyresPrekazkuAPreplanuj(float prekazkaMm) {
         sim.applyExtraBackoff(stav.ujetoMm, stav.uhel, stav.gyroOk);
     }
 
-    obnovMapuPoZastaveni();
+    // Po kolizi udělej delší klidové přeskenování (12 skenů ~2 s), ať si robot všimne i 2. stěny (L-roh) nebo nové svíčky!
+    obnovMapuPoZastaveni(12, 2600);
     snprintf(msg, sizeof(msg),
-             "BACHA PŘEKÁŽKA (%.0f mm)! Zastaveno%s, mapa aktualizována -> přehodnocuji trasu!",
+             "BACHA PŘEKÁŽKA (%.0f mm)! Zastaveno%s, přeskenováno (12 skenů) -> přehodnocuji trasu!",
              prekazkaMm, vzaduVolno ? " + couvnuto 13 cm" : "");
     sim.triggerReplan(msg);
     zpracujVyrazenouSvicku();
@@ -507,8 +519,8 @@ static void provedPresnyDojezdNaSvicku(const Sim::Action& a) {
                  "POZOR: Před svíčkou stojí stěna (%.0f mm) – zastavuji, aktualizuji mapu a objedu ji!",
                  akt.stenaVzdalMm);
         sim.addLog(msg);
-        obnovMapuPoZastaveni();
-        sim.triggerReplan("Stěna mezi robotem a svíčkou – přeplánuji nájezd z otevřené strany!");
+        obnovMapuPoZastaveni(12, 2600);
+        sim.triggerReplan("Stěna mezi robotem a svíčkou – přeskenováno, přeplánuji nájezd z otevřené strany!");
         zpracujVyrazenouSvicku();
         odesliSimStavTed(true);
         return;
@@ -719,7 +731,46 @@ static void zpracujRadekPc(char* line) {
                 staticMap.reset();
                 fieldLoc.unlock();
                 fieldMap.reset();
+                fieldDet->reset();
+                sim.resetDetectedField();
                 gyroZeroed = false;
+                freeLocMode = false;
+            }
+            if (strcmp(line, "SIM REFIT_FIELD") == 0) {
+                fieldDet->reset();
+                sim.resetDetectedField();
+                staticMap.reset();
+                fieldLoc.unlock();
+                fieldMap.reset();
+                freeLocMode = false;
+                sim.addLog("Pole odemčeno — přepočítávám z okolních skenů...");
+            }
+            if (strncmp(line, "SIM LIVE_LOC ", 13) == 0) {
+                bool on = (atoi(line + 13) != 0);
+                freeLocMode = on;
+                if (on) {
+                    autoFov = false;
+                    config.fov_limited = false; // 360° pro spolehlivé držení kotev při pohybu rukou!
+                    if (fieldDet && !fieldDet->isLocked() && fieldDet->lastFit().valid) {
+                        fieldDet->lockNow();
+                        const fd::FieldFit& ff = fieldDet->lockedFit();
+                        sim.setDetectedField(ff.field_w_mm, ff.field_h_mm,
+                                             ff.robot_x_mm, ff.robot_y_mm, -ff.field_theta_deg,
+                                             (uint8_t)ff.env_type, ff.confidence, true);
+                    }
+                    int sCnt = 0;
+                    staticMap.getStaticBoxes(staticBoxes, sCnt, 2);
+                    if (!fieldLoc.isLocked() && sCnt >= 2) {
+                        fieldLoc.lockMap(staticBoxes, sCnt);
+                    }
+                    int cCnt = fieldMap.getConfirmed(confirmedMapTargets, MAX_DETECTED_BOXES, 5);
+                    aktualizujStatickouMapuVSim(cCnt);
+                    sim.addLog("VOLNÝ POHYB [L]: ZAP! Pole + kotvy zamčeny, FoV=360° — hýbej robotem, sleduji polohu a zpřesňuji mapu.");
+                } else {
+                    sim.addLog("VOLNÝ POHYB [L]: VYP. Mapa a kotvy zůstávají zachovány.");
+                }
+                odesliSimStavTed(true);
+                return;
             }
         }
         Sim::Action a;
@@ -867,8 +918,9 @@ void setup() {
 
     lidar.init();
     sim.begin();
-    Serial.printf("# [INIT] Kybernoid 27 | Wi-Fi AP '%s' (%s UDP:%u TCP:%u) | offset=183°\n",
-                  WIFI_AP_SSID, WiFi.softAPIP().toString().c_str(), WIFI_UDP_PORT, WIFI_TCP_PORT);
+    fieldDet = new fd::FieldDetector();
+    Serial.printf("# [INIT] Kybernoid 27 | Wi-Fi AP '%s' (%s UDP:%u TCP:%u) | offset=183° | heap=%u B\n",
+                  WIFI_AP_SSID, WiFi.softAPIP().toString().c_str(), WIFI_UDP_PORT, WIFI_TCP_PORT, ESP.getFreeHeap());
 }
 
 void loop() {
@@ -882,22 +934,72 @@ void loop() {
         int rawCount = lidar.getCompletedScan(scanPoints, MAX_LIDAR_POINTS);
         // Pokud naslouchá field_viz.py, odešli plný nefiltrovaný 360° sken (vč. dist==0 mimo dosah)
         odesliRawUdpSken(scanPoints, rawCount, lidar.getScanFps(), config.angle_offset_deg);
+        // Surový 360° náhled okolí (zdi, boty, diváci) pro 3. mapu pole v sim_viz.py
+        sim.setFieldRawPreview(scanPoints, rawCount, config.min_range_mm, config.min_intensity);
         int validCount = 0, boxCount = 0, staticCount = 0, targetCount = 0, routeCount = 0;
+
+        // 2a. Sjednocená detekce pole (360° nefiltrovaný sken PŘED ořezem FilterPipeline!)
+        if (fieldDet && !sim.isInField() && !fieldDet->isLocked()) {
+            const fd::FieldFit& ff = fieldDet->pushAndAnalyze(scanPoints, rawCount, true);
+            if (ff.valid) {
+                // Konvence úhlů: FieldDetector theta CCW, MissionSim heading CW -> záporné znaménko!
+                sim.setDetectedField(ff.field_w_mm, ff.field_h_mm,
+                                     ff.robot_x_mm, ff.robot_y_mm, -ff.field_theta_deg,
+                                     (uint8_t)ff.env_type, ff.confidence, fieldDet->isLocked());
+                if (fieldDet->isLocked()) {
+                    char fmsg[112];
+                    snprintf(fmsg, sizeof(fmsg), "POLE ZAMČENO [%s]: %.2f×%.2f m, start (%.0f,%.0f), θ=%.1f° (%.0f%%).",
+                             fd::envTypeName(ff.env_type),
+                             ff.field_w_mm * 0.001f, ff.field_h_mm * 0.001f,
+                             ff.robot_x_mm, ff.robot_y_mm, ff.field_theta_deg,
+                             ff.confidence * 100.0f);
+                    sim.addLog(fmsg);
+                }
+            }
+        }
 
         float banLx[8], banLy[8];
         int banCnt = pripravLokalniBany(banLx, banLy);
         FilterPipeline::apply(scanPoints, rawCount, config, validCount);
+
+        // 2b. Ořež vše vně detekovaného pole (zdi pokoje, boty, nohy diváků) před BoxDetector/StaticMapTracker!
+        if (fieldDet && (fieldDet->isLocked() || fieldDet->lastFit().valid)) {
+            if (freeLocMode) {
+                // Při pohybu rukou [L] maskuj jen když kotvy spolehlivě drží pozici (jinak při přenosu neztrať kotvy!)
+                if (fieldLoc.isLocked() && fieldLoc.confidence() >= 0.40f && fieldLoc.lastErrorMm() < 90.0f) {
+                    float curFx = 0.0f, curFy = 0.0f, curFh = 0.0f;
+                    sim.getCurrentPose(curFx, curFy, curFh);
+                    validCount = fieldDet->maskOutsidePoints(scanPoints, rawCount, curFx, curFy, curFh);
+                }
+            } else if (!sim.isInField()) {
+                int kept = 0;
+                for (int i = 0; i < rawCount; i++) {
+                    if (!scanPoints[i].valid) continue;
+                    if (!fieldDet->isInsideStartField(scanPoints[i].x, scanPoints[i].y)) {
+                        scanPoints[i].valid = false;
+                    } else {
+                        kept++;
+                    }
+                }
+                validCount = kept;
+            } else {
+                float curFx = 0.0f, curFy = 0.0f, curFh = 0.0f;
+                sim.getCurrentPose(curFx, curFy, curFh);
+                validCount = fieldDet->maskOutsidePoints(scanPoints, rawCount, curFx, curFy, curFh);
+            }
+        }
+
         BoxDetector::process(scanPoints, rawCount, detectedBoxes, boxCount, 190.0f, 3, 3.2f, banLx, banLy, banCnt);
         staticMap.update(scanPoints, rawCount, detectedBoxes, boxCount);
-        staticMap.getStaticBoxes(staticBoxes, staticCount, 3);
-        staticMap.getStaticTargets(staticTargets, targetCount, staticRoute, routeCount, 3, config.fov_limited);
+        staticMap.getStaticBoxes(staticBoxes, staticCount, freeLocMode ? 2 : 3);
+        staticMap.getStaticTargets(staticTargets, targetCount, staticRoute, routeCount, freeLocMode ? 2 : 3, config.fov_limited);
 
         // Lokalizace podle kotev (RobotLocalizer) + kumulativní statická mapa (GlobalFieldMap) přímo na ESP32
         const BoundingBox* locBoxes = (staticCount >= 2) ? staticBoxes : detectedBoxes;
         int locBoxCount = (staticCount >= 2) ? staticCount : boxCount;
 
         // Automatické zamknutí referenčních kotev ze startu po ustálení (min. 8 skenů a >= 2 boxy)
-        if (!fieldLoc.isLocked() && !sim.isInField() && staticCount >= 2 && staticMap.getTotalScans() >= 8) {
+        if (!fieldLoc.isLocked() && !sim.isInField() && !freeLocMode && staticCount >= 2 && staticMap.getTotalScans() >= 8) {
             if (fieldLoc.lockMap(staticBoxes, staticCount)) {
                 char msg[96];
                 snprintf(msg, sizeof(msg), "KOTVY ZAMČENY ze startu: %d boxů (%d kotevních párů).",
@@ -906,14 +1008,23 @@ void loop() {
             }
         }
         if (fieldLoc.isLocked() && locBoxCount >= 2) {
-            bool useGyro = sim.isInField() && stav.gyroOk && gyroZeroed;
+            bool useGyro = !freeLocMode && sim.isInField() && stav.gyroOk && gyroZeroed;
             fieldLoc.estimatePose(locBoxes, locBoxCount, useGyro, stav.uhel);
         }
 
         // Průběžné krmení statické mapy GlobalFieldMap, kdykoli robot stojí v klidu (loop() neběží během jízdy motorů!).
-        // Díky 360° FoV v poli a hlasování ve StaticMapTracker se mapa plynule zpřesňuje i mezi stisky mezerníku!
+        // Díky 360° FoV v poli i v režimu [L] se mapa plynule zpřesňuje!
         float rx = 0.0f, ry = 0.0f, rdeg = 0.0f;
-        if (!sim.isInField()) {
+        if (freeLocMode) {
+            if (fieldLoc.isLocked() && fieldLoc.confidence() >= 0.35f && fieldLoc.lastK() >= 2 && fieldLoc.lastErrorMm() < 95.0f) {
+                rx = fieldLoc.robotX();
+                ry = fieldLoc.robotY();
+                rdeg = fieldLoc.robotDeg();
+                if (targetCount > 0) {
+                    fieldMap.ingestTargets(staticTargets, targetCount, rx, ry, rdeg);
+                }
+            }
+        } else if (!sim.isInField()) {
             rx = fieldLoc.isLocked() ? fieldLoc.robotX() : 0.0f;
             ry = fieldLoc.isLocked() ? fieldLoc.robotY() : 0.0f;
             rdeg = fieldLoc.isLocked() ? fieldLoc.robotDeg() : 0.0f;
@@ -945,14 +1056,16 @@ void loop() {
         aktualizujStatickouMapuVSim(confirmedCount);
         sim.setRawPreview(scanPoints, rawCount, config.max_range_mm, config.fov_limited, config.angle_offset_deg);
 
-        // ŽIVÉ PROPOJENÍ MAPY A KROKŮ: když robot stojí v poli, jakákoli nově potvrzená svíčka nebo zpřesněná stěna
-        // ze spodní mapy AKTUALIZOVANÁ se okamžitě propíše do velké mapy vpravo i do dalšího kroku!
-        if (simMode && sim.isInField() && sim.getScale() >= 0.95f && confirmedCount > 0) {
-            int minK = (stav.gyroOk && gyroZeroed) ? 2 : 3;
-            bool anchorOk = fieldLoc.isLocked() && fieldLoc.confidence() >= 0.55f &&
-                            fieldLoc.lastK() >= minK && fieldLoc.lastErrorMm() < 75.0f;
+        // ŽIVÉ PROPOJENÍ MAPY A KROKŮ: když robot stojí v poli (nebo v režimu volného pohybu [L]),
+        // jakákoli nově potvrzená svíčka, zpřesněná stěna i poloha z kotev se okamžitě propíší do velké mapy!
+        if (simMode && (freeLocMode || (sim.isInField() && sim.getScale() >= 0.95f)) && confirmedCount > 0) {
+            int minK = (freeLocMode || (stav.gyroOk && gyroZeroed)) ? 2 : 3;
+            float maxErr = freeLocMode ? 95.0f : 75.0f;
+            float minConf = freeLocMode ? 0.35f : 0.55f;
+            bool anchorOk = fieldLoc.isLocked() && fieldLoc.confidence() >= minConf &&
+                            fieldLoc.lastK() >= minK && fieldLoc.lastErrorMm() < maxErr;
             sim.syncFromStaticMap(anchorOk, fieldLoc.robotX(), fieldLoc.robotY(), fieldLoc.robotDeg(),
-                                  fieldLoc.lastK(), fieldLoc.lastErrorMm());
+                                  fieldLoc.lastK(), fieldLoc.lastErrorMm(), freeLocMode);
             zpracujVyrazenouSvicku();
         }
 
