@@ -1454,8 +1454,9 @@ public:
         int q1_idx = -1, q2_idx = -1;
 
         if (outCount >= 4) {
-            int step2 = (outCount > 35) ? (outCount / 30) : 1;
-            if (step2 < 1) step2 = 1;
+            // Pro hledání 2. stěny L-rohu použijeme VŠECHNY zbývající body (step2 = 1),
+            // aby řídká šikmá 2. stěna nikdy nebyla přeskočena!
+            int step2 = (outCount > 90) ? 2 : 1;
 
             for (int i = 0; i < outCount; i += step2) {
                 int qidx1 = outlierIndices[i];

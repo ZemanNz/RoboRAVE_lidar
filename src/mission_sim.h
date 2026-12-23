@@ -111,6 +111,14 @@ inline void robotToWorld(const Pose& p, float rx, float ry, float& wx, float& wy
     wx = p.x + rx * c + ry * s;
     wy = p.y - rx * s + ry * c;
 }
+inline void worldToRobot(const Pose& p, float wx, float wy, float& outRx, float& outRy) {
+    float h = p.h * (float)M_PI / 180.0f;
+    float c = cosf(h), s = sinf(h);
+    float dx = wx - p.x;
+    float dy = wy - p.y;
+    outRx = dx * c - dy * s;
+    outRy = dx * s + dy * c;
+}
 inline float pointSegDist(float px, float py, float ax, float ay, float bx, float by) {
     float dx = bx - ax, dy = by - ay;
     float l2 = dx * dx + dy * dy;
@@ -408,7 +416,10 @@ public:
 
         // 1. Zpřesnění existujících nezhasnutých svíček (včetně stěn a nájezdového bodu)
         // 2. Automatické přidání nově objevených svíček z GlobalFieldMap (max 4, rozestup >= 600 mm)
+        // 3. Pokud nová svíčka z AKTUAL. nevyhovuje aktuální startovní hraně (2.4 m vs 3.5 m),
+        //    zkusíme přepnout rozložení hřiště tak, aby se dovnitř vešly VŠECHNY svíčky!
         int newlyAdded = 0;
+        bool triedRefit = false;
         for (int s = 0; s < _staticCount; s++) {
             const TargetDetail& st = _staticMapTargets[s];
             float cx, cy, wpx, wpy;
@@ -462,7 +473,18 @@ public:
                     _dirty = true;
                 }
             } else if (_candleCount < MAX_CANDLES) {
-                // Rezerva +-250 mm pro 4. svíčku, pokud auto-fit na startu centroval jen 3 viditelné svíčky!
+                bool strictlyOut = (cx < 40.0f || cx > FIELD_W_MM - 40.0f ||
+                                    cy < 40.0f || cy > FIELD_H_MM - 40.0f);
+                if (strictlyOut && !triedRefit && _staticCount >= 2) {
+                    triedRefit = true;
+                    if (tryRefitFieldForAllTargets()) {
+                        // Přepočítáme novou polohu aktuální svíčky po přehození startovní hrany
+                        robotToWorld(_start, st.candle_x, st.candle_y, cx, cy);
+                        robotToWorld(_start, st.waypoint_x, st.waypoint_y, wpx, wpy);
+                    }
+                }
+
+                // Rezerva +-250 mm pro 4. svíčku po případném refitu
                 bool inField = (cx >= -250.0f && cx <= FIELD_W_MM + 250.0f &&
                                 cy >= 30.0f   && cy <= FIELD_H_MM + 250.0f);
                 float ccx = constrain(cx, 70.0f, FIELD_W_MM - 70.0f);
@@ -471,10 +493,13 @@ public:
                 float cwpy = constrain(wpy + (ccy - cy), 40.0f, FIELD_H_MM - 40.0f);
 
                 bool tooClose = false;
+                int closeId = -1;
+                float closeDist = 9999.0f;
                 for (int c = 0; c < _candleCount; c++) {
-                    if (hypotf(_candles[c].x - ccx, _candles[c].y - ccy) < 600.0f) {
+                    float d = hypotf(_candles[c].x - ccx, _candles[c].y - ccy);
+                    if (d < 600.0f) {
                         tooClose = true;
-                        break;
+                        if (d < closeDist) { closeDist = d; closeId = _candles[c].id; }
                     }
                 }
                 if (inField && !tooClose) {
@@ -485,6 +510,13 @@ public:
                     logf("NOVÁ SVÍČKA #%d (%s) objevena v poli na (%.0f, %.0f) mm!",
                          _candles[_candleCount - 1].id, typeName(st.type), ccx, ccy);
                     _dirty = true;
+                } else if (millis() - _lastSkipLogMs > 5000) {
+                    _lastSkipLogMs = millis();
+                    if (!inField) {
+                        logf("SVÍČKA z AKTUAL. přeskočena: mimo pole (%.0f, %.0f) mm.", cx, cy);
+                    } else {
+                        logf("SVÍČKA z AKTUAL. přeskočena: moc blízko #%d (%.0f mm).", closeId, closeDist);
+                    }
                 }
             }
         }
@@ -783,6 +815,7 @@ private:
 
     bool _dirty = true;
     uint32_t _lastSendMs = 0;
+    uint32_t _lastSkipLogMs = 0;
 
     // Propojení s reálným robotem RBCX (výchozí: poloviční vzdálenosti 0.5x!)
     bool   _realEnabled = true;
@@ -1050,6 +1083,77 @@ private:
             outLongWall = bestLong;
         }
         return found;
+    }
+
+    // Za jízdy: pokud nově objevená svíčka z AKTUAL. nevyhovuje původně zvolené startovní hraně
+    // (např. start byl na kratší 2.4 m stěně, ale reálně to je delší 3.5 m stěna), zkusí znovu
+    // napasovat celé hřiště a beze ztráty stavu přemapuje robota, zhasnuté/aktivní svíčky i stěny.
+    bool tryRefitFieldForAllTargets() {
+        if (_staticCount < 2) return false;
+        Pose oldStart = _start;
+
+        // Spočítáme současnou rezervu (minMargin) všech cílů z AKTUAL. pro aktuální _start
+        float curMargin = 1e9f;
+        for (int i = 0; i < _staticCount; i++) {
+            float wx, wy;
+            robotToWorld(oldStart, _staticMapTargets[i].candle_x, _staticMapTargets[i].candle_y, wx, wy);
+            curMargin = fminf(curMargin, fminf(wx, FIELD_W_MM - wx));
+            curMargin = fminf(curMargin, fminf(wy, FIELD_H_MM - wy));
+        }
+
+        float newMargin = -1e9f;
+        bool newLongWall = false;
+        if (!autoFitStartFromTargets(_staticMapTargets, _staticCount, newMargin, newLongWall)) {
+            _start = oldStart;
+            return false;
+        }
+
+        // Přepneme jen tehdy, když se rozložení citelně zlepší a rozumně se do pole vejde
+        if (newMargin < -50.0f || newMargin <= curMargin + 80.0f) {
+            _start = oldStart;
+            return false;
+        }
+
+        Pose newStart = _start;
+        float dH = angleDiff(newStart.h, oldStart.h);
+        auto remapPt = [&](float& x, float& y) {
+            float rx, ry;
+            worldToRobot(oldStart, x, y, rx, ry);
+            robotToWorld(newStart, rx, ry, x, y);
+        };
+
+        remapPt(_pose.x, _pose.y);
+        _pose.x = constrain(_pose.x, 30.0f, FIELD_W_MM - 30.0f);
+        _pose.y = constrain(_pose.y, 30.0f, FIELD_H_MM - 30.0f);
+        _pose.h = norm360(_pose.h + dH);
+
+        for (int i = 0; i < _candleCount; i++) {
+            remapPt(_candles[i].x, _candles[i].y);
+            _candles[i].x = constrain(_candles[i].x, 50.0f, FIELD_W_MM - 50.0f);
+            _candles[i].y = constrain(_candles[i].y, 50.0f, FIELD_H_MM - 50.0f);
+            _candles[i].wallDeg = norm360(_candles[i].wallDeg + dH);
+            if (_candles[i].fixedWp) {
+                remapPt(_candles[i].wpx, _candles[i].wpy);
+                _candles[i].wpx = constrain(_candles[i].wpx, 40.0f, FIELD_W_MM - 40.0f);
+                _candles[i].wpy = constrain(_candles[i].wpy, 40.0f, FIELD_H_MM - 40.0f);
+            }
+        }
+        for (int w = 0; w < _wallCount; w++) {
+            remapPt(_walls[w].x1, _walls[w].y1);
+            remapPt(_walls[w].x2, _walls[w].y2);
+        }
+        for (int b = 0; b < _bannedObsCount; b++) {
+            remapPt(_bannedObsX[b], _bannedObsY[b]);
+        }
+        if (_hasVia) {
+            remapPt(_viaX, _viaY);
+        }
+
+        logf("PŘEHOZENO HŘIŠTĚ: %s stěna, start (%.0f, %.0f) mm, úhel %.0f° (rezerva %.0f -> %.0f mm, %d cílů).",
+             newLongWall ? "delší (3.5 m)" : "kratší (2.4 m)",
+             newStart.x, newStart.y, newStart.h, curMargin, newMargin, _staticCount);
+        _dirty = true;
+        return true;
     }
 
     void snapshot() {

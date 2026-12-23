@@ -152,7 +152,7 @@ static void zpracujVyrazenouSvicku() {
         fieldMap.banAndRemove(bx, by, 380.0f);
         fieldLoc.removeAnchorNear(bx, by, 380.0f);
         staticMap.reset();
-        int cCnt = fieldMap.getConfirmed(confirmedMapTargets, MAX_DETECTED_BOXES, 3);
+        int cCnt = fieldMap.getConfirmed(confirmedMapTargets, MAX_DETECTED_BOXES, 5);
         aktualizujStatickouMapuVSim(cCnt);
     }
 }
@@ -439,7 +439,7 @@ static void obnovMapuPoZastaveni() {
         sim.setRawPreview(scanPoints, lastRaw, config.max_range_mm, config.fov_limited, config.angle_offset_deg);
     }
 
-    int cCnt = fieldMap.getConfirmed(confirmedMapTargets, MAX_DETECTED_BOXES, 3);
+    int cCnt = fieldMap.getConfirmed(confirmedMapTargets, MAX_DETECTED_BOXES, 5);
     for (int i = 0; i < cCnt; i++) {
         if (confirmedMapTargets[i].hits >= 8) {
             fieldLoc.tryAddConfirmedBoxAnchor(confirmedMapTargets[i].box);
@@ -697,7 +697,7 @@ static void zpracujRadekPc(char* line) {
                     posliDoRbcx(CMD_NULUJ_UHEL, 0.0f);
                     gyroZeroed = true;
                 }
-                int cCnt = fieldMap.getConfirmed(confirmedMapTargets, MAX_DETECTED_BOXES, 3);
+                int cCnt = fieldMap.getConfirmed(confirmedMapTargets, MAX_DETECTED_BOXES, 5);
                 aktualizujStatickouMapuVSim(cCnt);
             }
             if (sim.handleLine(line)) {
@@ -861,7 +861,7 @@ void loop() {
             }
         }
 
-        int confirmedCount = fieldMap.getConfirmed(confirmedMapTargets, MAX_DETECTED_BOXES, 3);
+        int confirmedCount = fieldMap.getConfirmed(confirmedMapTargets, MAX_DETECTED_BOXES, 5);
         for (int i = 0; i < confirmedCount; i++) {
             if (confirmedMapTargets[i].hits >= 8) {
                 fieldLoc.tryAddConfirmedBoxAnchor(confirmedMapTargets[i].box);

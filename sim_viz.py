@@ -958,6 +958,8 @@ class SimViz:
         rx, ry, _ = st["robot"]
         if st["step"] == 0:
             self.trail = [(rx, ry)]
+        elif self.trail and math.hypot(self.trail[-1][0] - rx, self.trail[-1][1] - ry) > 500.0:
+            self.trail = [(rx, ry)]
         elif not self.trail or (abs(self.trail[-1][0] - rx) > 1 or abs(self.trail[-1][1] - ry) > 1):
             self.trail.append((rx, ry))
         if st["state"] == "DONE" and self.auto:
