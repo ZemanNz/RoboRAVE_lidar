@@ -74,6 +74,7 @@ struct WorldCandle {
     bool  extinguished;
     int   failCount;     // kolikrát se robot zasekl / zastavil před překážkou u této svíčky
     int   lastFailStep;  // ochrana proti dvojímu započtení v jednom kroku
+    uint8_t wpRealignCount; // kolikrát jsme u této svíčky přejeli na upřesněný 45° nájezd L-rohu
 };
 
 struct WorldWall {
@@ -355,7 +356,8 @@ public:
         if (_target < 0 || _target >= _candleCount) return;
         const WorldCandle& tc = _candles[_target];
 
-        // 1. Jsme těsně před svíčkou (TURN_TO_CANDLE / APPROACH_CANDLE) — nestojí mezi námi nově zjištěná stěna?
+        // 1. Jsme těsně před svíčkou (TURN_TO_CANDLE / APPROACH_CANDLE) — nestojí mezi námi nově zjištěná stěna
+        //    nebo se svíčka zblízka upřesnila z 1 stěny na L-roh (posun nájezdu o ~45°)?
         if (_state == State::TURN_TO_CANDLE || _state == State::APPROACH_CANDLE) {
             bool blockedByWall = false;
             for (int w = 0; w < _wallCount; w++) {
@@ -365,17 +367,50 @@ public:
                     break;
                 }
             }
-            bool wrongSide = false;
+            if (blockedByWall) {
+                recordTargetStuck("u svíčky zjištěna stěna v cestě – objedu ji z otevřené strany!");
+                return;
+            }
             if (tc.fixedWp) {
                 float dWp = hypotf(_pose.x - tc.wpx, _pose.y - tc.wpy);
                 float fromCandDeg = bearingDeg(tc.x, tc.y, _pose.x, _pose.y);
-                if (dWp > 260.0f && fabsf(angleDiff(fromCandDeg, tc.wallDeg)) > 55.0f) {
-                    wrongSide = true;
+                float angErr = fabsf(angleDiff(fromCandDeg, tc.wallDeg));
+
+                // L-roh (2 stěny): pokud jsme přijeli z 1-stěnového směru (~45° mimo osu L-rohu),
+                // slušně přejedeme na správný 45° nájezdový bod bez započtení kolize (max 2× na svíčku).
+                if (tc.type == TARGET_CORNER && dWp > 160.0f && angErr > 28.0f &&
+                    _candles[_target].wpRealignCount < 2) {
+                    _candles[_target].wpRealignCount++;
+                    float wx, wy;
+                    waypointFor(_target, wx, wy);
+                    if (segmentClear(_pose.x, _pose.y, wx, wy, _target)) {
+                        _hasVia = false;
+                        _state = State::TURN_TO_WP;
+                        logf("L-ROH UPŘESNĚN (#%d): přejíždím na správný 45° nájezd (odchylka %.0f°, posun %.0f mm)!",
+                             tc.id, angErr, dWp);
+                        _dirty = true;
+                        return;
+                    }
+                    bool hv = false;
+                    float vx = 0, vy = 0, dist = 0;
+                    if (planPathToWaypoint(_target, wx, wy, hv, vx, vy, dist) && hv) {
+                        _hasVia = true;
+                        _viaX = vx;
+                        _viaY = vy;
+                        _state = State::TURN_TO_VIA;
+                        logf("L-ROH UPŘESNĚN (#%d): objíždím na správný 45° nájezd přes VIA (%.0f, %.0f)!",
+                             tc.id, vx, vy);
+                        _dirty = true;
+                        return;
+                    }
+                    recordTargetStuck("L-roh upřesněn, ale přímý přesun na 45° nájezd blokován – přeplánuji!");
+                    return;
                 }
-            }
-            if (blockedByWall || wrongSide) {
-                recordTargetStuck("u svíčky zjištěna stěna v cestě – objedu ji z otevřené strany!");
-                return;
+
+                if (dWp > 260.0f && angErr > 55.0f) {
+                    recordTargetStuck("u svíčky zjištěna stěna v cestě – objedu ji z otevřené strany!");
+                    return;
+                }
             }
         }
 
@@ -980,6 +1015,7 @@ private:
         c.extinguished = false;
         c.failCount = 0;
         c.lastFailStep = -1;
+        c.wpRealignCount = 0;
         _candleCount++;
     }
 
@@ -1340,6 +1376,7 @@ private:
             _candles[i].extinguished = false;
             _candles[i].failCount = 0;
             _candles[i].lastFailStep = -1;
+            _candles[i].wpRealignCount = 0;
         }
         _dirty = true;
     }
