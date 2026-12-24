@@ -524,10 +524,20 @@ public:
 #ifdef ARDUINO
     const FieldFit& pushAndAnalyze(const LidarPoint* pts, int nPts, bool autoLock = true) {
         int n = std::min(nPts, FD_MAX_PTS);
-        for (int i = 0; i < n; ++i) {
-            inAng_[i] = pts[i].angle_deg;
-            inDst_[i] = pts[i].valid ? pts[i].dist_mm : 0.0f;
-            inInt_[i] = pts[i].intensity;
+        if (nPts <= FD_MAX_PTS) {
+            for (int i = 0; i < n; ++i) {
+                inAng_[i] = pts[i].angle_deg;
+                inDst_[i] = pts[i].valid ? pts[i].dist_mm : 0.0f;
+                inInt_[i] = pts[i].intensity;
+            }
+        } else {
+            // Při 3 Hz (~1300 bodů) rovnoměrně převzorkuj přes celých 360°, ať se neuřízne druhá polovina!
+            for (int i = 0; i < FD_MAX_PTS; ++i) {
+                int idx = (i * nPts) / FD_MAX_PTS;
+                inAng_[i] = pts[idx].angle_deg;
+                inDst_[i] = pts[idx].valid ? pts[idx].dist_mm : 0.0f;
+                inInt_[i] = pts[idx].intensity;
+            }
         }
         return pushAndAnalyze(inAng_, inDst_, inInt_, n, autoLock);
     }

@@ -25,7 +25,7 @@
 // ============================================================================
 
 #define LIDAR_RX_PIN 13
-#define LIDAR_TX_PIN 10
+#define LIDAR_TX_PIN 14
 
 // Wi-Fi přístupový bod:
 //   - UDP 3334: ultrarychlý 1-paketový binární přenos pro sim_viz.py --wifi (SimWifiPacket)
@@ -184,6 +184,7 @@ static void resetujSjednocenouDetekci(bool resetField) {
 
 static bool simMode = true;      // výchozí sim_viz.py (lidar_viz.py po připojení pošle "VIZ")
 static bool autoFov = true;      // na startu 180°, po vyjetí do pole automaticky 360°
+static bool autoLidarHz = true;  // hybridní režim: 3 Hz HD na startu -> 6 Hz za jízdy v poli
 static bool gyroZeroed = false;  // true po vynulování gyra RBCX na startovní úhel 0.0°
 static bool freeLocMode = false; // klávesa L: volný pohyb robotem rukou + živá lokalizace podle kotev
 
@@ -537,6 +538,8 @@ static int zpracujSjednocenySken(int rawCount, bool syncToSim) {
 // takže se nová svíčka i 2. stěna (L-roh) okamžitě propíší do plánu před dalším krokem.
 static void obnovMapuPoZastaveni(int targetScans = 9, uint32_t timeoutMs = 2000) {
     if (sim.getScale() < 0.95f) return;
+    if (lidar.getTargetHz() <= 3 && targetScans > 5) targetScans = 5;
+    if (lidar.isSpeedSwitching() && timeoutMs < 2600) timeoutMs = 2600;
 
     int fresh = 0;
     uint32_t t0 = millis();
@@ -821,6 +824,30 @@ static void zpracujRadekPc(char* line) {
                     int cCnt = anchorTrk.exportStartRelTargets(sf, confirmedMapTargets, MAX_DETECTED_BOXES, 3);
                     aktualizujStatickouMapuVSim(cCnt);
                 }
+                if (autoLidarHz) {
+                    if (lidar.setScanHz(6)) {
+                        sim.addLog("LiDAR přepnut z 3 Hz (HD start) -> 6 Hz (svižná jízda + antikolize).");
+                    }
+                }
+            }
+            if (strncmp(line, "SIM LIDAR_HZ ", 13) == 0) {
+                int hz = atoi(line + 13);
+                if (hz == 0) {
+                    autoLidarHz = true;
+                    uint8_t tgt = sim.isInField() ? 6 : 3;
+                    lidar.setScanHz(tgt, true);
+                    char lmsg[80];
+                    snprintf(lmsg, sizeof(lmsg), "LiDAR otáčky: AUTO (%u Hz).", tgt);
+                    sim.addLog(lmsg);
+                } else if (hz >= 3 && hz <= 8) {
+                    autoLidarHz = false;
+                    lidar.setScanHz((uint8_t)hz, true);
+                    char lmsg[80];
+                    snprintf(lmsg, sizeof(lmsg), "LiDAR otáčky ručně přepnuty na %d Hz.", hz);
+                    sim.addLog(lmsg);
+                }
+                odesliSimStavTed(true);
+                return;
             }
             if (sim.handleLine(line)) {
                 resetujSjednocenouDetekci(false);
@@ -829,15 +856,18 @@ static void zpracujRadekPc(char* line) {
             if (isReset) {
                 autoState = AUTO_IDLE;
                 autoFov = true;
+                autoLidarHz = true;
                 config.fov_limited = true; // zpět na předních 180° na startu
                 resetujSjednocenouDetekci(true);
                 gyroZeroed = false;
                 freeLocMode = false;
+                lidar.setScanHz(3);
             }
             if (strcmp(line, "SIM REFIT_FIELD") == 0) {
                 resetujSjednocenouDetekci(true);
                 freeLocMode = false;
-                sim.addLog("Pole odemčeno — přepočítávám z okolních skenů...");
+                if (autoLidarHz) lidar.setScanHz(3);
+                sim.addLog("Pole odemčeno — přepočítávám z okolních skenů (3 Hz HD)...");
             }
             if (strncmp(line, "SIM LIVE_LOC ", 13) == 0) {
                 bool on = (atoi(line + 13) != 0);
@@ -916,7 +946,7 @@ static void odesliRawUdpSken(const LidarPoint* pts, int rawCount, float fps, flo
 
     rawScanSeq++;
     int chunks = (rawCount + RAW_CHUNK_MAX_PTS - 1) / RAW_CHUNK_MAX_PTS;
-    if (chunks > 4) chunks = 4;
+    if (chunks > 8) chunks = 8;
 
     float normOff = fmodf(angleOffDeg, 360.0f);
     if (normOff < 0.0f) normOff += 360.0f;
@@ -1000,6 +1030,14 @@ void setup() {
     Serial1.begin(UART_BAUD, SERIAL_8N1, UART_RX_PIN, UART_TX_PIN);
     delay(100);
 
+    // Velké objekty alokuj PŘED WiFi.softAP(), dokud je heap čistý a nefragmentovaný!
+    fieldDet  = new fd::FieldDetector();
+    candleExt = new uct::InsideCandleExtractor();
+    lidar.init();
+    lidar.setScanHz(3, true); // Na startu 3 Hz HD sken (~1330 bodů/otáčku), odešle se po 3,5 s rozběhu
+    sim.begin();
+    pinMode(BOOT_BTN_PIN, INPUT_PULLUP);
+
     // Wi-Fi AP pro bezdrátové připojení notebooku (UDP 3334 = sim_viz.py, TCP 3333 = lidar_viz.py)
     WiFi.mode(WIFI_AP);
     WiFi.softAP(WIFI_AP_SSID, WIFI_AP_PASS);
@@ -1009,12 +1047,7 @@ void setup() {
     wifiServer.setNoDelay(true);
     wifiUdp.begin(WIFI_UDP_PORT);
 
-    lidar.init();
-    sim.begin();
-    pinMode(BOOT_BTN_PIN, INPUT_PULLUP);
-    fieldDet  = new fd::FieldDetector();
-    candleExt = new uct::InsideCandleExtractor();
-    Serial.printf("# [INIT] Kybernoid 27 | Wi-Fi AP '%s' (%s UDP:%u TCP:%u) | offset=183° | heap=%u B\n",
+    Serial.printf("# [INIT] Kybernoid 27 | Wi-Fi AP '%s' (%s UDP:%u TCP:%u) | offset=183° | 3Hz HD start | heap=%u B\n",
                   WIFI_AP_SSID, WiFi.softAPIP().toString().c_str(), WIFI_UDP_PORT, WIFI_TCP_PORT, ESP.getFreeHeap());
 }
 

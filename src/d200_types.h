@@ -6,8 +6,8 @@
 //  Základní datové struktury a konstanty pro D200 / LD14P
 // ============================================================
 
-// Maximální počet bodů na jednu 360° otáčku (při 4000 Hz a 6 Hz je to cca 667 bodů)
-#define MAX_LIDAR_POINTS 750
+// Maximální počet bodů na jednu 360° otáčku (při 4000 Hz a 3 Hz je to ~1333 bodů)
+#define MAX_LIDAR_POINTS 1400
 #define MAX_DETECTED_WALLS 6
 #define MAX_DETECTED_CANDLES 4
 

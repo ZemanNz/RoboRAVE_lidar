@@ -747,6 +747,20 @@ def main():
     locked_fit: fv.FieldFit = None
     live_pose = (0.0, 0.0, 0.0)
     status_note = ""
+    hz_modes = [3, 4, 6, 8, 0]  # 0 = AUTO (3 Hz start -> 6 Hz jízda)
+    hz_idx = 0
+    hz_btn_rect = pygame.Rect(0, 0, 0, 0)
+
+    def apply_hz(next_idx: int):
+        nonlocal hz_idx, status_note
+        hz_idx = next_idx % len(hz_modes)
+        hz = hz_modes[hz_idx]
+        lbl = "AUTO" if hz == 0 else f"{hz} Hz"
+        if mode == "WIFI" and wifi:
+            wifi.send_cmd(f"SIM LIDAR_HZ {hz}")
+            status_note = f"LiDAR frekvence -> {lbl}"
+        else:
+            status_note = f"Frekvence ({lbl}) funguje jen v --wifi"
 
     def load_file(idx: int):
         nonlocal file_idx, cur_pts, source_label, cached_res
@@ -801,9 +815,14 @@ def main():
         for ev in pygame.event.get():
             if ev.type == pygame.QUIT:
                 running = False
+            elif ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 1:
+                if hz_btn_rect.collidepoint(ev.pos):
+                    apply_hz(hz_idx + 1)
             elif ev.type == pygame.KEYDOWN:
                 if ev.key == pygame.K_ESCAPE:
                     running = False
+                elif ev.key == pygame.K_h:
+                    apply_hz(hz_idx + 1)
                 elif ev.key == pygame.K_RIGHT and scan_files:
                     mode = "FILE"
                     load_file(file_idx + 1)
@@ -874,9 +893,16 @@ def main():
         W, H = scr.get_size()
         scr.fill(BG)
         scr.blit(f_title.render("KYBERNOID 27 — KROKOVÁ DIAGNOSTIKA DETEKCE (6 PANELŮ)", True, CYAN), (14, 11))
+        hz_val = hz_modes[hz_idx]
+        hz_txt = "HZ: AUTO [H]" if hz_val == 0 else f"HZ: {hz_val} Hz [H]"
+        hz_w = f_sm.size(hz_txt)[0] + 18
+        hz_btn_rect = pygame.Rect(W - hz_w - 14, 9, hz_w, 24)
+        pygame.draw.rect(scr, (38, 62, 92) if hz_val == 3 else (32, 42, 56), hz_btn_rect, border_radius=5)
+        pygame.draw.rect(scr, CYAN if hz_val == 3 else (90, 110, 130), hz_btn_rect, 1, border_radius=5)
+        scr.blit(f_sm.render(hz_txt, True, CYAN if hz_val == 3 else TXT), (hz_btn_rect.x + 9, hz_btn_rect.y + 5))
         note_s = f" | {status_note}" if status_note else ""
-        hint = f"{source_label}{note_s}   |   [L] pohyb rukou  [←/→] skeny  [1–4] demo  [R] reset"
-        scr.blit(f_sm.render(hint, True, GREEN if live_loc else DIM), (W - f_sm.size(hint)[0] - 14, 15))
+        hint = f"{source_label}{note_s}   |   [L] pohyb  [←/→] skeny  [1–4] demo  [R] reset"
+        scr.blit(f_sm.render(hint, True, GREEN if live_loc else DIM), (hz_btn_rect.x - f_sm.size(hint)[0] - 14, 15))
 
         gap = 10
         cols, rows = 3, 2

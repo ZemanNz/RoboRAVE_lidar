@@ -34,7 +34,7 @@ static constexpr float APPROACH_END_MM  = 200.0f;
 static constexpr float CANDLE_EDGE_MIN  = 210.0f;
 static constexpr float MIN_CANDLE_SEP   = 560.0f;
 static constexpr int   MAX_BOXES        = 4;
-static constexpr int   MAX_IN_PTS       = 360;
+static constexpr int   MAX_IN_PTS       = 480;
 static constexpr int   MAX_BANS         = 8;
 
 struct UWall {
@@ -282,11 +282,16 @@ public:
     }
 
 private:
+    struct Proj { float t; int16_t idx; };
     float   px_[MAX_IN_PTS], py_[MAX_IN_PTS];
     uint8_t vis_[MAX_IN_PTS];
     int16_t q_[MAX_IN_PTS];
     int16_t pool_[MAX_IN_PTS];
     int16_t mPool_[MAX_IN_PTS];
+    int16_t bestInl_[MAX_IN_PTS];
+    Proj    proj_[MAX_IN_PTS];
+    int16_t rem_[MAX_IN_PTS];
+    int16_t rem2_[MAX_IN_PTS];
     UBox    rawBoxes_[24];
     UBox    boxes_[24];
 
@@ -294,13 +299,9 @@ private:
                      float minLen, float maxLen, int minPts, float maxGap, float maxRmse,
                      UWall& outWall) {
         if (n < minPts) return false;
-        int16_t bestInl[MAX_IN_PTS];
         int bestN = 0;
         float bestScore = -1.0f;
-        int step = (n > 45) ? 2 : 1;
-
-        struct Proj { float t; int16_t idx; };
-        Proj proj[MAX_IN_PTS];
+        int step = (n > 100) ? 3 : ((n > 45) ? 2 : 1);
 
         for (int ai = 0; ai < n; ai += step) {
             float ax = px_[idxs[ai]], ay = py_[idxs[ai]];
@@ -319,25 +320,25 @@ private:
                 for (int k = 0; k < n; ++k) {
                     float vx = px_[idxs[k]] - ax, vy = py_[idxs[k]] - ay;
                     if (fabsf(vx * nx + vy * ny) <= 22.0f) {
-                        proj[pn++] = {vx * ux + vy * uy, idxs[k]};
+                        proj_[pn++] = {vx * ux + vy * uy, idxs[k]};
                     }
                 }
                 if (pn < minPts) continue;
-                std::sort(proj, proj + pn, [](const Proj& a, const Proj& b) { return a.t < b.t; });
+                std::sort(proj_, proj_ + pn, [](const Proj& a, const Proj& b) { return a.t < b.t; });
 
                 int rStart = 0;
                 for (int k = 1; k <= pn; ++k) {
-                    if (k == pn || (proj[k].t - proj[k - 1].t) > maxGap) {
+                    if (k == pn || (proj_[k].t - proj_[k - 1].t) > maxGap) {
                         int subN = k - rStart;
                         if (subN >= minPts) {
-                            float span = proj[k - 1].t - proj[rStart].t;
+                            float span = proj_[k - 1].t - proj_[rStart].t;
                             if (span >= minLen && span <= maxLen) {
                                 float lenBonus = 1.0f - std::min(1.0f, fabsf(span - 320.0f) / 300.0f);
                                 float sc = subN * 12.0f + span * 0.14f + lenBonus * 35.0f;
                                 if (sc > bestScore) {
                                     bestScore = sc;
                                     bestN = subN;
-                                    for (int j = 0; j < subN; ++j) bestInl[j] = proj[rStart + j].idx;
+                                    for (int j = 0; j < subN; ++j) bestInl_[j] = proj_[rStart + j].idx;
                                 }
                             }
                         }
@@ -348,7 +349,7 @@ private:
         }
         if (bestN < minPts) return false;
         float rmse = 999.0f;
-        if (!pcaFitWall(px_, py_, bestInl, bestN, outWall, rmse)) return false;
+        if (!pcaFitWall(px_, py_, bestInl_, bestN, outWall, rmse)) return false;
         if (rmse > maxRmse || outWall.length_mm < minLen || outWall.length_mm > maxLen + 25.0f) return false;
         return true;
     }
@@ -369,23 +370,22 @@ private:
     }
 
     bool extractOneTarget(const UBox& box, const fd::FieldFit& fit, UTarget& out) {
-        int16_t rem[MAX_IN_PTS], rem2[MAX_IN_PTS];
         int remN = box.idx_count;
-        memcpy(rem, &mPool_[box.idx_start], remN * sizeof(int16_t));
+        memcpy(rem_, &mPool_[box.idx_start], remN * sizeof(int16_t));
 
         UWall walls[2];
         int wN = 0;
 
         // 1. stěna (až 490 mm)
         UWall seg1;
-        if (fitBestWall(rem, remN, false, 0.0f, false, 115.0f, 490.0f, 4, 150.0f, 24.0f, seg1)) {
+        if (fitBestWall(rem_, remN, false, 0.0f, false, 115.0f, 490.0f, 4, 150.0f, 24.0f, seg1)) {
             walls[wN++] = seg1;
-            remN = stripWallPts(rem, remN, seg1, rem2, 28.0f, 55.0f);
-            memcpy(rem, rem2, remN * sizeof(int16_t));
+            remN = stripWallPts(rem_, remN, seg1, rem2_, 28.0f, 55.0f);
+            memcpy(rem_, rem2_, remN * sizeof(int16_t));
 
             // 2. stěna (kolmá -> L-roh, min_pts=4 proti falešné stěně přes svíčku!)
             UWall seg2;
-            if (fitBestWall(rem, remN, true, seg1.angle_deg, true, 110.0f, 490.0f, 4, 150.0f, 24.0f, seg2)) {
+            if (fitBestWall(rem_, remN, true, seg1.angle_deg, true, 110.0f, 490.0f, 4, 150.0f, 24.0f, seg2)) {
                 float dCorner = std::min(
                     std::min(pointToSegDist(seg2.x1, seg2.y1, seg1.x1, seg1.y1, seg1.x2, seg1.y2),
                              pointToSegDist(seg2.x2, seg2.y2, seg1.x1, seg1.y1, seg1.x2, seg1.y2)),
@@ -409,8 +409,8 @@ private:
                         snap(seg2);
                     }
                     walls[wN++] = seg2;
-                    remN = stripWallPts(rem, remN, seg2, rem2, 28.0f, 55.0f);
-                    memcpy(rem, rem2, remN * sizeof(int16_t));
+                    remN = stripWallPts(rem_, remN, seg2, rem2_, 28.0f, 55.0f);
+                    memcpy(rem_, rem2_, remN * sizeof(int16_t));
                 }
             }
         }
@@ -438,12 +438,12 @@ private:
             int bestCnt = 0;
             float bestCx = 0.0f, bestCy = 0.0f;
             for (int i = 0; i < remN; ++i) {
-                float pxi = px_[rem[i]], pyi = py_[rem[i]];
+                float pxi = px_[rem_[i]], pyi = py_[rem_[i]];
                 int cnt = 0;
                 float sx = 0.0f, sy = 0.0f;
                 for (int j = 0; j < remN; ++j) {
-                    if (hypotf(px_[rem[j]] - pxi, py_[rem[j]] - pyi) <= 60.0f) {
-                        sx += px_[rem[j]]; sy += py_[rem[j]]; cnt++;
+                    if (hypotf(px_[rem_[j]] - pxi, py_[rem_[j]] - pyi) <= 60.0f) {
+                        sx += px_[rem_[j]]; sy += py_[rem_[j]]; cnt++;
                     }
                 }
                 if (cnt <= bestCnt) continue;
@@ -452,7 +452,7 @@ private:
                 // Izolační test: 120mm okolí nesmí tvořit protáhlou čáru (> 125 mm)
                 float mnX = 1e9f, mxX = -1e9f, mnY = 1e9f, mxY = -1e9f;
                 for (int j = 0; j < remN; ++j) {
-                    float qx = px_[rem[j]], qy = py_[rem[j]];
+                    float qx = px_[rem_[j]], qy = py_[rem_[j]];
                     if (hypotf(qx - nx, qy - ny) <= 120.0f) {
                         if (qx < mnX) mnX = qx;
                         if (qx > mxX) mxX = qx;

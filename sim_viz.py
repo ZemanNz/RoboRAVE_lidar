@@ -778,6 +778,8 @@ class SimViz:
         self.rx_buf = b""
         self.last_reconnect = 0.0
         self.free_loc = False
+        self.lidar_hz_modes = [0, 3, 6, 8]  # 0 = AUTO (3Hz start -> 6Hz jízda)
+        self.lidar_hz_idx = 0
         self.last_udp_log_seq = 0
         self.orig_static_map = None  # Původní statická mapa ze startovního SNAPSHOTu (levá mapka)
 
@@ -818,14 +820,15 @@ class SimViz:
         self.btn_source = Button((x, y, half, 35), "ZDROJ: PC", None, "Z")
         self.btn_clear = Button((x + half + 10, y, half, 35), "SMAZAT SVÍČKY", "SIM CLEAR", "")
         y += 41
-        third = (w - 20) // 3
-        self.btn_real = Button((x, y, third, 35), "ROBOT: ZAP", None, "B")
-        self.btn_scale = Button((x + third + 10, y, third, 35), "MĚŘÍTKO: 0.5×", None, "K")
-        self.btn_stop = Button((x + 2 * (third + 10), y, third, 35), "STOP", "SIM STOP", "X")
+        fourth = (w - 30) // 4
+        self.btn_real = Button((x, y, fourth, 35), "ROBOT: ZAP", None, "B")
+        self.btn_scale = Button((x + fourth + 10, y, fourth, 35), "MĚŘ.: 1.0×", None, "K")
+        self.btn_hz = Button((x + 2 * (fourth + 10), y, fourth, 35), "HZ: AUTO", None, "H")
+        self.btn_stop = Button((x + 3 * (fourth + 10), y, w - 3 * (fourth + 10), 35), "STOP", "SIM STOP", "X")
         self.buttons = [self.btn_step, self.btn_auto, self.btn_reset, self.btn_mode, self.btn_snap,
                         self.btn_place, self.btn_aim, self.btn_type, self.btn_demo,
                         self.btn_source, self.btn_clear,
-                        self.btn_real, self.btn_scale, self.btn_stop]
+                        self.btn_real, self.btn_scale, self.btn_hz, self.btn_stop]
         self.panel_info_y = y + 44
 
     def sync_local(self):
@@ -1548,6 +1551,11 @@ class SimViz:
         elif b is self.btn_scale:
             sc = self.state.get("scale", 0.5) if self.state else 0.5
             self.send(f"SIM SCALE {1.0 if sc < 0.75 else 0.5:.1f}")
+        elif b is self.btn_hz:
+            self.lidar_hz_idx = (self.lidar_hz_idx + 1) % len(self.lidar_hz_modes)
+            hz = self.lidar_hz_modes[self.lidar_hz_idx]
+            self.btn_hz.label = "HZ: AUTO" if hz == 0 else f"HZ: {hz} Hz"
+            self.send(f"SIM LIDAR_HZ {hz}")
         elif b is self.btn_stop:
             self.auto = False
             self.waiting_real = False
@@ -1630,6 +1638,8 @@ class SimViz:
                         self.press(self.btn_real)
                     elif k == pygame.K_k:
                         self.press(self.btn_scale)
+                    elif k == pygame.K_h:
+                        self.press(self.btn_hz)
                     elif k == pygame.K_x:
                         self.press(self.btn_stop)
                     elif k == pygame.K_1:
