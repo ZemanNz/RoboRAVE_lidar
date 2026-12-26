@@ -221,9 +221,9 @@ inline void turn_gyro(float target_global_angle, float speed = 20.0f, uint32_t t
         max_speed = 100.0f;
     }
 
-    float min_speed = 4.5f;
-    float ramp_up_deg = 20.0f;
-    float ramp_down_deg = (max_speed > 30.0f) ? 48.0f : 40.0f;
+    float min_speed = 12.0f;
+    float ramp_up_deg = 10.0f;
+    float ramp_down_deg = (max_speed > 55.0f) ? 30.0f : 22.0f;
     const float offset_deg = 2.5f;
 
     bool turn_left = (delta_angle < 0.0f);
@@ -345,9 +345,9 @@ inline void move_straight_gyro(float mm, float speed, float target_heading = glo
     if (abs_target_speed < 10.0f) abs_target_speed = 10.0f;
     if (abs_target_speed > 100.0f) abs_target_speed = 100.0f;
 
-    float min_drive_speed = std::min(12.0f, abs_target_speed);
-    float accel_distance_mm = std::min(200.0f, real_target_mm * 0.30f);
-    float decel_distance_mm = std::min(240.0f, real_target_mm * 0.35f);
+    float min_drive_speed = std::min(35.0f, abs_target_speed);
+    float accel_distance_mm = std::min(60.0f, real_target_mm * 0.12f);
+    float decel_distance_mm = std::min(85.0f, real_target_mm * 0.18f);
     float speed_sign = reverse ? -1.0f : 1.0f;
 
     // Kompenzace rozdílu průměrů kol (UMBmark)
