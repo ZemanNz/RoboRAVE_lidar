@@ -1524,7 +1524,8 @@ class FieldDetector:
             return FieldFit(valid=False)
 
         best = FieldFit(valid=False)
-        compact = [cl for cl in clusters if not cl.is_large_obstacle]
+        # Povolíme i větší L-rohy/U-boxy (span až 650 mm, např. 551×265), které jen těsně překročí 540 mm
+        compact = [cl for cl in clusters if (not cl.is_large_obstacle) or (cl.span_mm <= 660.0 and cl.point_count >= 9)]
 
         cand_thetas: List[float] = []
         for da in dom_angles:
@@ -1640,7 +1641,8 @@ class FieldDetector:
                         cand_xls.append(max(lo_xl, min(hi_xl, cu_min - pad_c)))
                         cand_xls.append(max(lo_xl, min(hi_xl, cu_max + pad_c - max_w)))
 
-                # Dedup + výběr nejlepšího okna podle vážených svíček (L/U přednostně celé uvnitř!)
+                # Dedup + výběr nejlepšího okna podle vážených svíček (s plným odstupem FIELD_WALL_MARGIN_MM!)
+                full_m = FIELD_WALL_MARGIN_MM + 25.0  # 165 mm, aby stěna svíčky neskončila v ořezové zóně zdi!
                 best_xl = lo_xl
                 best_wsc = -1e12
                 seen_xl: List[float] = []
@@ -1655,23 +1657,30 @@ class FieldDetector:
                     full_ws: List[float] = []
                     part_ws: List[float] = []
                     clip_pen = 0.0
+                    min_lr_clear = 450.0
                     for ccu, ccv, cu_min, cu_max, cv_min, cv_max, q_w in cl_info:
                         if not (y_min + 30.0 <= ccv <= y_max - 30.0):
                             continue
-                        if cu_min >= xl + 35.0 and cu_max <= xr - 35.0 and cv_min >= y_min + 30.0 and cv_max <= y_max - 30.0:
+                        if cu_min >= xl + full_m and cu_max <= xr - full_m and cv_min >= y_min + 30.0 and cv_max <= y_max - 30.0:
                             full_ws.append(q_w)
+                            c_clr = min(cu_min - xl, xr - cu_max)
+                            if c_clr < min_lr_clear:
+                                min_lr_clear = c_clr
                         elif xl + 50.0 <= ccu <= xr - 50.0:
                             part_ws.append(q_w)
                             if q_w >= 2.5:
-                                clip_pen += 420.0
+                                clip_pen += 520.0
+                            else:
+                                clip_pen += 120.0
                     full_ws.sort(reverse=True)
                     part_ws.sort(reverse=True)
-                    wsc = sum(full_ws[:4]) * 900.0 + sum(part_ws[:4]) * 260.0 - clip_pen
+                    clr_bonus = (min(min_lr_clear, 450.0) * 2.2) if full_ws else 0.0
+                    wsc = sum(full_ws[:4]) * 900.0 + sum(part_ws[:4]) * 260.0 + clr_bonus - clip_pen
                     # Jemný tie-breaker: přicvaknutí ke silnější zdi a pozice robota blíž středu
                     if abs(xl - lo_xl) < 15.0:
-                        wsc += (120.0 if wl >= wr * 0.7 else 40.0)
+                        wsc += (90.0 if wl >= wr * 0.7 else 30.0)
                     elif abs(xl - hi_xl) < 15.0:
-                        wsc += (120.0 if wr > wl * 0.7 else 40.0)
+                        wsc += (90.0 if wr > wl * 0.7 else 30.0)
                     wsc -= 0.12 * abs(rx_c - 0.5 * max_w)
                     if wsc > best_wsc:
                         best_wsc = wsc
