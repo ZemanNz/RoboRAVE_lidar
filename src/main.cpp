@@ -12,6 +12,8 @@
 #include "mission_sim.h"
 #include "candle_approach.h"
 #include "robot_uart_protocol.h"
+#include "blbot_detector.h"
+#include "blbot_controller.h"
 
 // ============================================================================
 //  LIDAR_SVICKY_27 — Sjednocené hlavní ESP32 (oba vizualizéry + RBCX)
@@ -47,6 +49,20 @@ static uint16_t           rawUdpPort    = 0;
 static uint32_t           lastRawPingMs = 0;
 static uint16_t           rawScanSeq    = 0;
 static RawScanChunkPacket rawChunkPkt;
+
+// UDP stream pro blbot_viz.py (větev mod_blby_robot)
+static IPAddress              blbotUdpIp;
+static uint16_t               blbotUdpPort   = 0;
+static uint32_t               lastBlbotTxMs  = 0;
+static BlbotWifiPacket        blbotTxPkt;
+static blbot::BlbotDetector*  blbotDet       = nullptr;
+static blbot::RuntimeState    blbotRt;
+static blbot::DetectionResult blbotLastDet;
+static bool                   blbotMode      = true; // výchozí režim na větvi mod_blby_robot
+static uint32_t               blbotLastVelMs = 0;
+static uint8_t                blbotSearchScans = 0;
+static uint32_t               blbotStateEnteredMs = 0;
+static int                    lastScanRawCount = 0;
 
 // Rychlý RAM buffer pro Wi-Fi / Serial: místo 100–1800 malých TCP paketů za snímek
 // složí celý JSON v RAM a odešle ho JEDNÍM voláním write() (< 1.5 ms, nulové zasekávání!)
@@ -279,10 +295,14 @@ static bool zkontrolujUdpStop() {
     while (n > 0 && (buf[n - 1] == '\r' || buf[n - 1] == '\n' || buf[n - 1] == ' ')) buf[--n] = '\0';
     udpPeerIp = wifiUdp.remoteIP();
     udpPeerPort = wifiUdp.remotePort();
-    if (strcmp(buf, "SIM STOP") == 0) {
+    if (strcmp(buf, "SIM STOP") == 0 || strcmp(buf, "BL STOP") == 0) {
         posliDoRbcx(CMD_STOP);
-        sim.addLog("Nouzový STOP odeslán do RBCX (UDP)!");
-        odesliUdpStav(true);
+        if (strcmp(buf, "BL STOP") == 0) {
+            blbotRt.stop();
+        } else {
+            sim.addLog("Nouzový STOP odeslán do RBCX (UDP)!");
+            odesliUdpStav(true);
+        }
         return true;
     }
     return false;
@@ -801,6 +821,522 @@ static int  rxIdxUsb = 0;
 static char rxLineWifi[128];
 static int  rxIdxWifi = 0;
 
+static void odesliRawUdpSken(const LidarPoint* pts, int rawCount, float fps, float angleOffDeg);
+
+static void odesliBlbotUdp(bool force = false) {
+    if (blbotUdpPort == 0 || !blbotDet) return;
+    uint32_t now = millis();
+    if (!force && (now - lastBlbotTxMs < 40)) return;
+    lastBlbotTxMs = now;
+    blbot::fillWifiPacket(blbotTxPkt, blbotRt, blbotLastDet, blbotDet->cfg,
+                          scanPoints, lastScanRawCount,
+                          lidar.getScanFps(), rbcxPripojeno(), stav.gyroOk, stav.uhel);
+    wifiUdp.beginPacket(blbotUdpIp, blbotUdpPort);
+    wifiUdp.write((const uint8_t*)&blbotTxPkt, sizeof(blbotTxPkt));
+    wifiUdp.endPacket();
+}
+
+static void startBlbotMission() {
+    blbotMode = true;
+    simMode = false;
+    autoState = AUTO_IDLE;
+    config.fov_limited = false;
+    config.max_range_mm = blbotDet ? blbotDet->cfg.maxRangeMm : 2200.0f;
+    posliDoRbcx(CMD_STOP);
+    if (rbcxPripojeno()) {
+        posliDoRbcx(CMD_NULUJ_UHEL, 0.0f);
+        gyroZeroed = true;
+    }
+    blbotRt.resetForStart();
+    blbotSearchScans = 0;
+    blbotStateEnteredMs = millis();
+    blbotLastVelMs = 0;
+    odesliBlbotUdp(true);
+}
+
+static void stopBlbotMission(const char* reason = "STOP.") {
+    posliDoRbcx(CMD_STOP);
+    blbotRt.stop();
+    blbotRt.setLog(reason);
+    odesliBlbotUdp(true);
+}
+
+static bool blbotZkontrolujPrekazkyBehemPohybu(uint16_t id, uint32_t timeoutMs,
+                                               int smerHlidani, float stopDistMm,
+                                               bool* outKolize = nullptr,
+                                               bool* outBlizkaSvicka = nullptr) {
+    if (outKolize) *outKolize = false;
+    if (outBlizkaSvicka) *outBlizkaSvicka = false;
+    if (smerHlidani != 0 && lidar.hasNewScan()) {
+        lidar.getCompletedScan(scanPoints, MAX_LIDAR_POINTS);
+    }
+    uint32_t t0 = millis();
+    uint32_t lastUi = millis();
+    while (millis() - t0 < timeoutMs) {
+        lidar.update(config);
+        aktualizujStavRbcx();
+        obsluzWifiKlienta();
+        if (zkontrolujStop(Serial)) { blbotRt.stop(); return false; }
+        if (wifiClient && wifiClient.connected() && zkontrolujStop(wifiClient)) { blbotRt.stop(); return false; }
+        if (zkontrolujUdpStop()) return false;
+
+        // Čerstvé skeny posílej živě i BĚHEM OTÁČENÍ (smerHlidani == 0), ať vizualizér nezamrzá!
+        if (lidar.hasNewScan()) {
+            int raw = lidar.getCompletedScan(scanPoints, MAX_LIDAR_POINTS);
+            lastScanRawCount = raw;
+            if (blbotDet) {
+                blbotRt.scans++;
+                blbotLastDet = blbotDet->process(scanPoints, raw);
+            }
+            odesliRawUdpSken(scanPoints, raw, lidar.getScanFps(), config.angle_offset_deg);
+            odesliBlbotUdp(true);
+
+            // Když jedeme dopředu ke stěně a cestou máme těsně před sebou pěknou volnou svíčku -> rovnou sfouknout!
+            if (outBlizkaSvicka && smerHlidani > 0) {
+                SvickaMereni sm = najdiSvickuVKuzelu(scanPoints, raw, 150.0f, 700.0f, 76.0f);
+                if (sm.nalezena && !sm.blokovanoStenou && sm.pocetBodu >= 3 && sm.sirkaMm >= 14.0f && sm.sirkaMm <= 82.0f) {
+                    posliDoRbcx(CMD_STOP);
+                    *outBlizkaSvicka = true;
+                    delay(60);
+                    aktualizujStavRbcx();
+                    return false;
+                }
+            }
+
+            if (smerHlidani != 0) {
+                bool hit = (smerHlidani > 0)
+                    ? jePrekazkaPredRobotem(scanPoints, raw, stopDistMm, 145.0f)
+                    : jePrekazkaZaRobotem(scanPoints, raw, stopDistMm, 145.0f);
+                if (hit) {
+                    posliDoRbcx(CMD_STOP);
+                    if (outKolize) *outKolize = true;
+                    delay(80);
+                    aktualizujStavRbcx();
+                    return false;
+                }
+            }
+        }
+
+        if (millis() - lastUi >= 45) {
+            lastUi = millis();
+            odesliBlbotUdp(true);
+        }
+        if (stav.posledniId == id && stav.hotovo) return true;
+        delay(2);
+    }
+    posliDoRbcx(CMD_STOP);
+    return false;
+}
+
+static bool blbotTurnAndWait(float angleDeg, float speedPct = blbot::TURN_SPEED_PCT) {
+    if (fabsf(angleDeg) < 2.5f) return true;
+    uint16_t id = posliDoRbcx(CMD_OTOC_O, angleDeg, 0.0f, speedPct);
+    return blbotZkontrolujPrekazkyBehemPohybu(id, 8000, 0, 0.0f);
+}
+
+static bool blbotDriveAndWait(float mm, float speedPct, int dirCheck, float stopDistMm,
+                              bool* outKolize = nullptr, bool* outBlizkaSvicka = nullptr) {
+    if (fabsf(mm) < 15.0f) return true;
+    uint16_t id = posliDoRbcx(CMD_JED_MM, 0.0f, mm, speedPct);
+    return blbotZkontrolujPrekazkyBehemPohybu(id, 12000, dirCheck, stopDistMm, outKolize, outBlizkaSvicka);
+}
+
+// Vybere směr objíždění stěny podle volnějšího místa vlevo/vpravo (výchozí střídání)
+static int8_t blbotVyberSmerObjizdeni(const LidarPoint* pts, int rawCount) {
+    float minL = 9999.0f, minR = 9999.0f;
+    for (int i = 0; i < rawCount; ++i) {
+        if (pts[i].dist_mm < 130.0f || pts[i].intensity < 15) continue;
+        float rel = blbot::wrap180(pts[i].angle_deg);
+        if (rel >= -115.0f && rel <= -65.0f && pts[i].dist_mm < minL) minL = pts[i].dist_mm;
+        if (rel >=   65.0f && rel <=  115.0f && pts[i].dist_mm < minR) minR = pts[i].dist_mm;
+    }
+    // Pokud máme znatelně víc místa vpravo, otočíme se doprava (+90°, stěna zůstane vlevo -> orbitSide = -1)
+    if (minR > minL + 180.0f) return -1;
+    if (minL > minR + 180.0f) return +1;
+    return (blbotRt.escapeCount % 2 == 0) ? -1 : +1;
+}
+
+static void blbotStepOnLoop(bool hasNewScan, int rawCount) {
+    if (!blbotDet) return;
+    if (hasNewScan) {
+        blbotRt.scans++;
+        blbotLastDet = blbotDet->process(scanPoints, rawCount,
+                                         blbotRt.justEscaped && blbotRt.searchSpinCount == 0);
+    }
+
+    if (!blbotRt.running) return;
+    if (!rbcxPripojeno()) {
+        stopBlbotMission("RBCX neni pripojeno!");
+        return;
+    }
+
+    uint32_t now = millis();
+    switch (blbotRt.state) {
+    case blbot::BL_SEARCH: {
+        if (!hasNewScan) break;
+        // Počkej aspoň na 2 čerstvé klidové skeny
+        if (blbotSearchScans < 1) {
+            blbotSearchScans++;
+            break;
+        }
+        blbotSearchScans = 0;
+        if (blbotLastDet.bestType != blbot::TGT_NONE) {
+            blbotRt.targetType      = blbotLastDet.bestType;
+            blbotRt.targetX         = blbotLastDet.targetX;
+            blbotRt.targetY         = blbotLastDet.targetY;
+            blbotRt.targetDistMm    = blbotLastDet.targetDistMm;
+            blbotRt.targetAngDeg    = blbotLastDet.targetAngDeg;
+            blbotRt.searchSpinCount = 0;
+            blbotRt.justEscaped     = false;
+            blbotRt.targetOpenCorner = false;
+            blbotRt.targetBestOrbit  = 0;
+            if (blbotRt.targetType == blbot::TGT_CORNER && blbotLastDet.bestCorner.valid) {
+                const blbot::WallCorner& lc = blbotLastDet.bestCorner;
+                blbotRt.targetOpenCorner = lc.onOpenSide;
+                blbotRt.targetCandleX    = lc.candleX;
+                blbotRt.targetCandleY    = lc.candleY;
+                // Křížový součin řekne kratší stranu obejití kolem vrcholu L/U rohu!
+                float vl = hypotf(lc.vx, lc.vy);
+                if (vl > 1.0f) {
+                    float det2 = (lc.vx / vl) * lc.dirY - (lc.vy / vl) * lc.dirX;
+                    blbotRt.targetBestOrbit = (det2 >= 0.0f) ? -1 : +1;
+                }
+            }
+            char msg[96];
+            const char* lbl = (blbotRt.targetType == blbot::TGT_SOLO_CANDLE) ? "VOLNA SVICKA"
+                            : (blbotRt.targetType == blbot::TGT_CORNER)
+                                ? (blbotLastDet.bestCorner.isU ? "U-BOX" : (blbotRt.targetOpenCorner ? "L-ROH (45° OTEVR.)" : "L-ROH (ZADU)"))
+                                : "STENA";
+            snprintf(msg, sizeof(msg), "CIL [%s]: %.0f mm, uhel %+.0f° -> otacim se!",
+                     lbl, blbotRt.targetDistMm, blbotRt.targetAngDeg);
+            blbotRt.setLog(msg);
+            blbotRt.state = blbot::BL_TURN_TARGET;
+            blbotStateEnteredMs = now;
+            odesliBlbotUdp(true);
+        } else {
+            blbotRt.searchSpinCount++;
+            if (blbotRt.searchSpinCount <= 5) {
+                blbotRt.setLog("Nevidim stenu -> otacim se o +70° a hledam dal.");
+                odesliBlbotUdp(true);
+                if (!blbotTurnAndWait(70.0f, blbot::TURN_SPEED_PCT)) return;
+            } else {
+                blbotRt.searchSpinCount = 0;
+                blbotRt.setLog("360° prazdne -> popojizdim 45 cm vpred.");
+                odesliBlbotUdp(true);
+                bool hit = false;
+                blbotDriveAndWait(450.0f, blbot::DRIVE_SPEED_PCT, +1, 280.0f, &hit);
+                if (hit && blbotRt.running) blbotTurnAndWait(120.0f, blbot::TURN_SPEED_PCT);
+            }
+        }
+        break;
+    }
+
+    case blbot::BL_TURN_TARGET: {
+        if (!blbotTurnAndWait(blbotRt.targetAngDeg, blbot::TURN_SPEED_PCT)) return;
+        blbotRt.state = blbot::BL_DRIVE_TARGET;
+        blbotStateEnteredMs = millis();
+        break;
+    }
+
+    case blbot::BL_DRIVE_TARGET: {
+        // Spojený L-roh / U-box z OTEVŘENÉ strany: jeď rovnou na nájezdový bod 45°/0° a otoč se na svíčku!
+        float stopDist = (blbotRt.targetType == blbot::TGT_SOLO_CANDLE) ? blbot::SOLO_STOP_MM
+                       : (blbotRt.targetType == blbot::TGT_CORNER && blbotRt.targetOpenCorner) ? 0.0f
+                       : blbot::WALL_STOP_MM;
+        float travelMm = blbotRt.targetDistMm - stopDist;
+        char msg[96];
+        snprintf(msg, sizeof(msg), "Jedu k %s %.0f mm...",
+                 blbotRt.targetType == blbot::TGT_SOLO_CANDLE ? "svicce"
+                 : (blbotRt.targetType == blbot::TGT_CORNER ? "L/U rohu" : "stene"), travelMm);
+        blbotRt.setLog(msg);
+        odesliBlbotUdp(true);
+
+        bool hit = false;
+        bool blizkaSvicka = false;
+        if (travelMm > 60.0f) {
+            float guard = (blbotRt.targetType == blbot::TGT_SOLO_CANDLE) ? 220.0f : 260.0f;
+            blbotDriveAndWait(travelMm, blbot::DRIVE_SPEED_PCT, +1, guard, &hit, &blizkaSvicka);
+            if (!blbotRt.running) return;
+        }
+        if (blizkaSvicka) {
+            blbotRt.setLog("Blizky kulaty shluk primo prede mnou -> rovnou ho sfouknu!");
+            blbotRt.state = blbot::BL_EXTINGUISH;
+        } else if (blbotRt.targetType == blbot::TGT_SOLO_CANDLE) {
+            blbotRt.state = blbot::BL_EXTINGUISH;
+        } else if (blbotRt.targetType == blbot::TGT_CORNER && blbotRt.targetOpenCorner) {
+            // Na konci nájezdu na 45° bod se natoč přímo dovnitř rohu na odhadovaný střed svíčky!
+            float relCx = blbotLastDet.bestCorner.valid ? blbotLastDet.bestCorner.candleX : blbotRt.targetCandleX;
+            float relCy = blbotLastDet.bestCorner.valid ? blbotLastDet.bestCorner.candleY : blbotRt.targetCandleY;
+            float aimDeg = atan2f(relCx, relCy) * 180.0f / (float)M_PI;
+            blbotRt.setLog("Jsem v 45° bode L/U rohu -> otacim se primo do svicky!");
+            odesliBlbotUdp(true);
+            if (!blbotTurnAndWait(aimDeg, blbot::TURN_SPEED_PCT)) return;
+            blbotRt.state = blbot::BL_EXTINGUISH;
+        } else {
+            blbotRt.state = blbot::BL_INSPECT;
+        }
+        blbotStateEnteredMs = millis();
+        break;
+    }
+
+    case blbot::BL_INSPECT: {
+        blbotRt.setLog("Kontroluji stenu zblizka (je svicka volne prede mnou?)...");
+        odesliBlbotUdp(true);
+        SvickaMereni m = zmerSvickuStabilne(lidar, scanPoints, config, 3, true, 1300, aktualizujStavRbcx);
+        if (!blbotRt.running) return;
+
+        if (m.nalezena && !m.blokovanoStenou) {
+            blbotRt.lastCandleAng  = m.uhelDeg;
+            blbotRt.lastCandleDist = m.distStredMm;
+            blbotRt.setLog("Svicka je prima pred stenou -> jedu ji rovnou zhasnout!");
+            blbotRt.state = blbot::BL_EXTINGUISH;
+        } else {
+            // Pokud jsme u spojeného L/U rohu zezadu, vyber rovnou kratší stranu k otevřené puse!
+            blbotRt.orbitSide = (blbotRt.targetBestOrbit != 0)
+                                    ? blbotRt.targetBestOrbit
+                                    : blbotVyberSmerObjizdeni(scanPoints, lastScanRawCount);
+            blbotRt.orbitFlipped = false;
+            char msg[96];
+            snprintf(msg, sizeof(msg), "Svicka kryta stenou -> otacim 90° a objizdim %s!",
+                     blbotRt.orbitSide < 0 ? "CCW (stred vlevo)" : "CW (stred vpravo)");
+            blbotRt.setLog(msg);
+            blbotRt.state = blbot::BL_ORBIT_ALIGN;
+        }
+        blbotStateEnteredMs = millis();
+        odesliBlbotUdp(true);
+        break;
+    }
+
+    case blbot::BL_ORBIT_ALIGN: {
+        // orbitSide = -1 (střed vlevo) -> otoč +90° vpravo; orbitSide = +1 (střed vpravo) -> otoč -90° vlevo
+        float turnDeg = (blbotRt.orbitSide < 0) ? 90.0f : -90.0f;
+        if (!blbotTurnAndWait(turnDeg, blbot::TURN_SPEED_PCT)) return;
+        blbotRt.orbitPrevGyro  = stav.uhel;
+        blbotRt.orbitAccumDeg  = 0.0f;
+        blbotRt.orbitStartMs   = millis();
+        blbotRt.orbitHitStreak = 0;
+        blbotRt.orbitCandleSeen = false;
+        blbotRt.orbitCandleSeenDeg = 0.0f;
+        blbotRt.sideCandleFound = false;
+        blbotRt.sideWallBlocked = false;
+        blbot::computeOrbitWheelSpeeds(blbotRt.orbitSide, 9999.0f,
+                                       blbotRt.velLeftPct, blbotRt.velRightPct);
+        blbotRt.state = blbot::BL_ORBIT_CIRCLE;
+        blbotLastVelMs = 0;
+        blbotRt.setLog("Objizdim stenu do kruhu (hledam svicku na boku)...");
+        odesliBlbotUdp(true);
+        break;
+    }
+
+    case blbot::BL_ORBIT_CIRCLE: {
+        // Sledování úhlu otočení kolem stěny přes gyroskop
+        float dAng = blbot::gyroAngleDiffSigned(blbotRt.orbitPrevGyro, stav.uhel);
+        blbotRt.orbitAccumDeg += dAng;
+        blbotRt.orbitPrevGyro  = stav.uhel;
+
+        if (fabsf(blbotRt.orbitAccumDeg) >= blbot::ORBIT_MAX_DEG ||
+            (now - blbotRt.orbitStartMs) >= blbot::ORBIT_TIMEOUT_MS) {
+            posliDoRbcx(CMD_STOP);
+            blbotRt.velLeftPct = blbotRt.velRightPct = 0.0f;
+            blbotRt.setLog("Objel jsem cely kruh bez svicky -> jedu pryc.");
+            blbotRt.state = blbot::BL_ESCAPE;
+            odesliBlbotUdp(true);
+            break;
+        }
+
+        if (hasNewScan) {
+            // 1. Antikolize dopředu během oblouku: napřed zkus obrátit směr kružnice (super pro U-box / kraj!)
+            if (jePrekazkaPredRobotem(scanPoints, rawCount, 240.0f, 145.0f)) {
+                posliDoRbcx(CMD_STOP);
+                blbotRt.velLeftPct = blbotRt.velRightPct = 0.0f;
+                if (!blbotRt.orbitFlipped) {
+                    blbotRt.orbitFlipped = true;
+                    blbotRt.orbitSide = (int8_t)(-blbotRt.orbitSide);
+                    blbotRt.setLog("Prekazka na kruznici -> otacim se o 180° a objizdim z druhe strany!");
+                    odesliBlbotUdp(true);
+                    if (!blbotTurnAndWait(180.0f, blbot::TURN_SPEED_PCT)) return;
+                    blbotRt.orbitPrevGyro  = stav.uhel;
+                    blbotRt.orbitAccumDeg  = 0.0f;
+                    blbotRt.orbitStartMs   = millis();
+                    blbotRt.orbitHitStreak = 0;
+                    blbot::computeOrbitWheelSpeeds(blbotRt.orbitSide, 9999.0f,
+                                                   blbotRt.velLeftPct, blbotRt.velRightPct);
+                    blbotLastVelMs = 0;
+                    break;
+                }
+                blbotRt.setLog("Prekazka na obou stranach kruznice -> couvam a menim smer!");
+                blbotRt.state = blbot::BL_ESCAPE;
+                odesliBlbotUdp(true);
+                break;
+            }
+
+            // 2. Kontrola boku: odstup od stěny + hledání nezakryté svíčky!
+            blbot::SideCheckResult sc = blbotDet->checkSideForOrbit(scanPoints, rawCount, blbotRt.orbitSide, 900.0f);
+            blbotRt.sideDistMm       = sc.sideDistMm;
+            blbotRt.sideCandleFound  = sc.candleFound;
+            blbotRt.sideWallBlocked  = sc.wallBlocked;
+            blbotRt.sideCandleAngDeg = sc.candleAngDeg;
+            blbotRt.sideCandleDistMm = sc.candleDistMm;
+
+            blbot::computeOrbitWheelSpeeds(blbotRt.orbitSide, sc.sideDistMm,
+                                           blbotRt.velLeftPct, blbotRt.velRightPct);
+
+            if (sc.candleFound) {
+                blbotRt.orbitHitStreak++;
+                blbotRt.lastCandleAng  = sc.candleAngDeg;
+                blbotRt.lastCandleDist = sc.candleDistMm;
+                if (blbotRt.orbitHitStreak >= 2 && !blbotRt.orbitCandleSeen) {
+                    blbotRt.orbitCandleSeen = true;
+                    blbotRt.orbitCandleSeenDeg = blbotRt.orbitAccumDeg;
+                    blbotRt.setLog("Svicka na boku zahlidnuta -> prejíždím roh (+32°) pro lepsi uhel!");
+                    odesliBlbotUdp(true);
+                }
+                // Nezastavuj hned na hraně stěny — přetoč ještě ~32° do volného úhlu!
+                if (blbotRt.orbitCandleSeen) {
+                    float passedDeg = fabsf(blbotRt.orbitAccumDeg - blbotRt.orbitCandleSeenDeg);
+                    if (passedDeg >= blbot::ORBIT_PAST_CORNER_DEG) {
+                        posliDoRbcx(CMD_STOP);
+                        blbotRt.velLeftPct = blbotRt.velRightPct = 0.0f;
+                        char msg[96];
+                        snprintf(msg, sizeof(msg), "DOBRY UHEL (+%.0f° od rohu, mezera %.0f°) -> otacim na svicku!",
+                                 passedDeg, sc.wallEdgeClearDeg);
+                        blbotRt.setLog(msg);
+                        blbotRt.state = blbot::BL_TURN_CANDLE;
+                        odesliBlbotUdp(true);
+                        break;
+                    }
+                }
+            } else {
+                // Pokud už byla svíčka potvrzená a najednou ji začíná krýt druhá stěna (U-box), hned zastav!
+                if (blbotRt.orbitCandleSeen) {
+                    posliDoRbcx(CMD_STOP);
+                    blbotRt.velLeftPct = blbotRt.velRightPct = 0.0f;
+                    blbotRt.setLog("U-box / konec pruzoru -> zastavuji v nejlepsim miste a otacim se!");
+                    blbotRt.state = blbot::BL_TURN_CANDLE;
+                    odesliBlbotUdp(true);
+                    break;
+                }
+                blbotRt.orbitHitStreak = 0;
+            }
+        }
+
+        // Posílej průběžné rychlosti pro hladkou kružnici (watchdog 300 ms na RBCX)
+        if (now - blbotLastVelMs >= 80) {
+            blbotLastVelMs = now;
+            posliDoRbcx(CMD_RYCHLOSTI, blbotRt.velLeftPct, blbotRt.velRightPct, 300.0f);
+        }
+        break;
+    }
+
+    case blbot::BL_TURN_CANDLE: {
+        delay(80);
+        if (!blbotTurnAndWait(blbotRt.lastCandleAng, blbot::TURN_SPEED_PCT)) return;
+        blbotRt.state = blbot::BL_EXTINGUISH;
+        blbotStateEnteredMs = millis();
+        break;
+    }
+
+    case blbot::BL_EXTINGUISH: {
+        SvickaMereni m = zmerSvickuStabilne(lidar, scanPoints, config, 3, true, 1400, aktualizujStavRbcx);
+        if (!blbotRt.running) return;
+
+        if (m.blokovanoStenou) {
+            blbotRt.setLog("Na posledni chvili blokovano stenou -> pokracuji v kruhu!");
+            blbotRt.state = blbot::BL_ORBIT_ALIGN;
+            odesliBlbotUdp(true);
+            break;
+        }
+        if (!m.nalezena) {
+            // Malý úhlový doscan doleva/doprava pro jistotu
+            blbotTurnAndWait(-18.0f, 55.0f);
+            m = zmerSvickuStabilne(lidar, scanPoints, config, 2, true, 1000, aktualizujStavRbcx);
+            if (!m.nalezena && blbotRt.running) {
+                blbotTurnAndWait(36.0f, 55.0f);
+                m = zmerSvickuStabilne(lidar, scanPoints, config, 2, true, 1000, aktualizujStavRbcx);
+            }
+            if (!blbotRt.running) return;
+            if (!m.nalezena || m.blokovanoStenou) {
+                blbotRt.setLog("Svicku jsem ztratil -> odjizdim k dalsi stene.");
+                blbotRt.state = blbot::BL_ESCAPE;
+                odesliBlbotUdp(true);
+                break;
+            }
+        }
+
+        // Až 2 přesné korekce úhlu na svíčku
+        for (int p = 0; p < 2 && fabsf(m.uhelDeg) > 2.5f && fabsf(m.uhelDeg) <= 45.0f; ++p) {
+            if (!blbotTurnAndWait(m.uhelDeg, 55.0f)) return;
+            SvickaMereni m2 = zmerSvickuStabilne(lidar, scanPoints, config, 2, true, 1100, aktualizujStavRbcx);
+            if (m2.blokovanoStenou) {
+                blbotRt.state = blbot::BL_ORBIT_ALIGN;
+                return;
+            }
+            if (m2.nalezena) m = m2;
+        }
+
+        float driveMm = m.distStredMm - blbot::EXTINGUISH_DIST_MM;
+        if (fabsf(driveMm) >= 30.0f) {
+            bool hit = false;
+            blbotDriveAndWait(driveMm, blbot::APPROACH_SPEED_PCT,
+                              driveMm > 0.0f ? +1 : -1, 185.0f, &hit);
+            if (!blbotRt.running) return;
+        }
+
+        // Finální jemné srovnání úhlu a hašení
+        SvickaMereni mFin = zmerSvickuStabilne(lidar, scanPoints, config, 2, true, 1000, aktualizujStavRbcx);
+        if (mFin.nalezena && fabsf(mFin.uhelDeg) > 3.0f && fabsf(mFin.uhelDeg) <= 35.0f) {
+            blbotTurnAndWait(mFin.uhelDeg, 50.0f);
+        }
+
+        uint16_t hid = posliDoRbcx(CMD_HASIT);
+        blbotZkontrolujPrekazkyBehemPohybu(hid, 3500, 0, 0.0f);
+        if (!blbotRt.running) return;
+
+        blbotRt.extinguishedCnt++;
+        char msg[96];
+        snprintf(msg, sizeof(msg), "SVICKA #%u ZHASNUTA! Odjizdim pryc bez pameti.", blbotRt.extinguishedCnt);
+        blbotRt.setLog(msg);
+        blbotRt.state = blbot::BL_ESCAPE;
+        odesliBlbotUdp(true);
+        break;
+    }
+
+    case blbot::BL_ESCAPE: {
+        // Odskok bez paměti z enkodérů: couvni -> otoč 135–165° pryč -> poodjeď 45 cm (příp. uhni do volna)
+        blbotRt.setLog("Odskok: couvam, otacim se pryc a poodjizdim...");
+        odesliBlbotUdp(true);
+        blbotDriveAndWait(-240.0f, 80.0f, -1, 175.0f);
+        if (!blbotRt.running) return;
+
+        float turnSign = (blbotRt.escapeCount % 2 == 0) ? 1.0f : -1.0f;
+        float turnAway = turnSign * (135.0f + (float)((blbotRt.escapeCount % 3) * 15));
+        if (!blbotTurnAndWait(turnAway, blbot::TURN_SPEED_PCT)) return;
+
+        bool hit = false;
+        blbotDriveAndWait(450.0f, blbot::DRIVE_SPEED_PCT, +1, 260.0f, &hit);
+        if (!blbotRt.running) return;
+        if (hit) {
+            if (!blbotTurnAndWait(turnSign * 95.0f, blbot::TURN_SPEED_PCT)) return;
+            blbotDriveAndWait(350.0f, blbot::DRIVE_SPEED_PCT, +1, 260.0f, &hit);
+            if (!blbotRt.running) return;
+        }
+
+        blbotRt.escapeCount++;
+        blbotRt.searchSpinCount = 0;
+        blbotRt.justEscaped = true;
+        blbotSearchScans = 0;
+        blbotRt.state = blbot::BL_SEARCH;
+        blbotRt.setLog("Hledam dalsi kratkou stenu vpredu (17-47 cm)...");
+        odesliBlbotUdp(true);
+        break;
+    }
+
+    default:
+        blbotRt.stop();
+        break;
+    }
+}
+
 static void zpracujRadekPc(char* line) {
     if (line[0] == '\0') return;
 
@@ -810,7 +1346,51 @@ static void zpracujRadekPc(char* line) {
     }
     if (strcmp(line, "VIZ") == 0) {
         simMode = false;
+        blbotMode = false;
         pcRawVystup().println(F("# [MODE] Prepnut na plny stream (lidar_viz.py)"));
+        return;
+    }
+    if (strncmp(line, "BL ", 3) == 0 || strcmp(line, "BL") == 0) {
+        blbotMode = true;
+        simMode = false;
+        if (strcmp(line, "BL START") == 0) {
+            startBlbotMission();
+        } else if (strcmp(line, "BL STOP") == 0) {
+            stopBlbotMission("STOP z vizualizeru.");
+        } else if (strncmp(line, "BL RANGE ", 9) == 0 && blbotDet) {
+            float r = (float)atof(line + 9);
+            if (r >= 1000.0f && r <= 4200.0f) {
+                blbotDet->cfg.maxRangeMm = r;
+                config.max_range_mm = r;
+                char msg[64];
+                snprintf(msg, sizeof(msg), "Dosah detekce sten -> %.2f m", r * 0.001f);
+                blbotRt.setLog(msg);
+            }
+        } else if (strncmp(line, "BL HZ ", 6) == 0) {
+            int hz = atoi(line + 6);
+            if (hz >= 3 && hz <= 8) {
+                lidar.setScanHz((uint8_t)hz, true);
+                char msg[64];
+                snprintf(msg, sizeof(msg), "LiDAR otacky -> %d Hz", hz);
+                blbotRt.setLog(msg);
+            }
+        } else if (strcmp(line, "BL TEST_ORBIT") == 0) {
+            if (rbcxPripojeno()) {
+                startBlbotMission();
+                blbotRt.orbitSide = -1;
+                blbotRt.orbitPrevGyro = stav.uhel;
+                blbotRt.orbitAccumDeg = 0.0f;
+                blbotRt.orbitStartMs = millis();
+                blbotRt.orbitHitStreak = 0;
+                blbot::computeOrbitWheelSpeeds(blbotRt.orbitSide, 9999.0f,
+                                               blbotRt.velLeftPct, blbotRt.velRightPct);
+                blbotRt.state = blbot::BL_ORBIT_CIRCLE;
+                blbotRt.setLog("TEST KRUHU: jedu CCW oblouk (R=47 cm)!");
+            } else {
+                blbotRt.setLog("TEST KRUHU: RBCX neni pripojeno!");
+            }
+        }
+        odesliBlbotUdp(true);
         return;
     }
     if (strncmp(line, "SIM ", 4) == 0) {
@@ -1002,6 +1582,7 @@ static void odesliRawUdpSken(const LidarPoint* pts, int rawCount, float fps, flo
         wifiUdp.beginPacket(rawUdpIp, rawUdpPort);
         wifiUdp.write((const uint8_t*)&rawChunkPkt, pktSize);
         wifiUdp.endPacket();
+        if (ci + 1 < chunks) delayMicroseconds(350); // zabrání zahlcení TX fronty Wi-Fi AP
     }
 }
 
@@ -1024,6 +1605,11 @@ static void obsluzUdp() {
                 lastRawPingMs = millis();
             } else if (strcmp(buf, "RAW STOP") == 0) {
                 rawUdpPort = 0;
+            } else if (strncmp(buf, "BL", 2) == 0 && (buf[2] == '\0' || buf[2] == ' ')) {
+                blbotUdpIp = wifiUdp.remoteIP();
+                blbotUdpPort = wifiUdp.remotePort();
+                zpracujRadekPc(buf);
+                odesliBlbotUdp(true);
             } else {
                 udpPeerIp = wifiUdp.remoteIP();
                 udpPeerPort = wifiUdp.remotePort();
@@ -1049,25 +1635,33 @@ void setup() {
     Serial1.begin(UART_BAUD, SERIAL_8N1, UART_RX_PIN, UART_TX_PIN);
     delay(100);
 
-    // Velké objekty alokuj PŘED WiFi.softAP(), dokud je heap čistý a nefragmentovaný!
-    fieldDet  = new fd::FieldDetector();
-    candleExt = new uct::InsideCandleExtractor();
+    // Na větvi mod_blby_robot alokuj JEN lehký blbotDet (~18 KB) místo fieldDet+candleExt (~50 KB),
+    // aby měla WiFi.softAP() hromadu souvislé volné RAM!
+    blbotDet  = new blbot::BlbotDetector();
     lidar.init();
-    lidar.setScanHz(3, true); // Na startu 3 Hz HD sken (~1330 bodů/otáčku), odešle se po 3,5 s rozběhu
+    simMode = false;
+    blbotMode = true;
+    config.fov_limited = false;
+    config.max_range_mm = blbotDet ? blbotDet->cfg.maxRangeMm : 2200.0f;
+    lidar.setScanHz(3, true);
     sim.begin();
     pinMode(BOOT_BTN_PIN, INPUT_PULLUP);
 
-    // Wi-Fi AP pro bezdrátové připojení notebooku (UDP 3334 = sim_viz.py, TCP 3333 = lidar_viz.py)
+    // Wi-Fi AP pro bezdrátové připojení notebooku (UDP 3334 = blbot_viz.py / sim_viz.py, TCP 3333 = lidar_viz.py)
+    Serial.printf("# [INIT] Pred WiFi.softAP | freeHeap=%u B | maxAlloc=%u B\n",
+                  ESP.getFreeHeap(), ESP.getMaxAllocHeap());
+    WiFi.persistent(false);
     WiFi.mode(WIFI_AP);
-    WiFi.softAP(WIFI_AP_SSID, WIFI_AP_PASS);
+    bool apOk = WiFi.softAP(WIFI_AP_SSID, WIFI_AP_PASS);
     WiFi.setSleep(false);
     WiFi.setTxPower(WIFI_POWER_19_5dBm);
     wifiServer.begin();
     wifiServer.setNoDelay(true);
     wifiUdp.begin(WIFI_UDP_PORT);
 
-    Serial.printf("# [INIT] Kybernoid 27 | Wi-Fi AP '%s' (%s UDP:%u TCP:%u) | offset=183° | 3Hz HD start | heap=%u B\n",
-                  WIFI_AP_SSID, WiFi.softAPIP().toString().c_str(), WIFI_UDP_PORT, WIFI_TCP_PORT, ESP.getFreeHeap());
+    Serial.printf("# [INIT] Kybernoid 27 BLBOT | AP '%s' ok=%d (%s UDP:%u TCP:%u) | 3Hz HD | heap=%u B\n",
+                  WIFI_AP_SSID, apOk ? 1 : 0, WiFi.softAPIP().toString().c_str(),
+                  WIFI_UDP_PORT, WIFI_TCP_PORT, ESP.getFreeHeap());
 }
 
 static void spustiSimPrikaz(const char* cmd) {
@@ -1117,6 +1711,16 @@ static void obsluzAutonomniStart() {
     }
 
     if (pressedEdge) {
+        if (blbotMode) {
+            if (blbotRt.running) {
+                stopBlbotMission("ZASTAVENO tlacitkem!");
+                Serial.println(F("# [BLBOT] STOP tlacitkem"));
+            } else {
+                startBlbotMission();
+                Serial.println(F("# [BLBOT] START tlacitkem -> jedu hledat steny (17-47 cm)!"));
+            }
+            return;
+        }
         if (autoState != AUTO_IDLE) {
             // Druhý stisk během přípravy/běhu = okamžitý nouzový STOP
             autoState = AUTO_IDLE;
@@ -1204,13 +1808,20 @@ void loop() {
 
     // 2. LiDAR: sběr bodů a výpočet detekce
     lidar.update(config);
+    bool gotNewScan = false;
+    int  gotRawCount = 0;
     if (lidar.hasNewScan()) {
         uint32_t tStart = micros();
         int rawCount = lidar.getCompletedScan(scanPoints, MAX_LIDAR_POINTS);
-        // Pokud naslouchá field_viz.py nebo pipeline_viz.py, odešli plný nefiltrovaný 360° sken
+        lastScanRawCount = rawCount;
+        gotNewScan = true;
+        gotRawCount = rawCount;
+        // Pokud naslouchá blbot_viz.py / field_viz.py / pipeline_viz.py, odešli plný nefiltrovaný 360° sken
         odesliRawUdpSken(scanPoints, rawCount, lidar.getScanFps(), config.angle_offset_deg);
 
-        if (simMode) {
+        if (blbotMode) {
+            // Blbot běží níže v blbotStepOnLoop()
+        } else if (simMode) {
             // Sjednocená 1:1 detekce z pipeline_viz.py:
             // FieldDetector -> ořez -> InsideCandleExtractor -> UnifiedAnchorTracker -> MissionSim
             zpracujSjednocenySken(rawCount, true);
@@ -1239,14 +1850,17 @@ void loop() {
         }
     }
 
-    // 3. Stav z RBCX (každých 40 ms) a 1-paketový výstup pro sim_viz.py
+    // 3. Stav z RBCX (každých 40 ms) a telemetrie
     aktualizujStavRbcx();
     sim.setRbcxStatus(rbcxPripojeno(), stav.gyroOk, stav.uhel, stav.ujetoMm);
 
-    // 4. Autonomní start a běh mise bez simulátoru (tlačítko RIGHT na RBCX nebo BOOT na ESP32)
+    // 4. Autonomní start (RIGHT na RBCX nebo BOOT na ESP32)
     obsluzAutonomniStart();
 
-    if (simMode) {
+    if (blbotMode) {
+        blbotStepOnLoop(gotNewScan, gotRawCount);
+        odesliBlbotUdp(gotNewScan);
+    } else if (simMode) {
         odesliSimStavTed();
     }
 }

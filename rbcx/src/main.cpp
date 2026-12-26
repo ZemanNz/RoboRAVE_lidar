@@ -14,9 +14,13 @@ auto& man = rb::Manager::get();
 // ============================================================================
 
 static PrikazPacket cekajiciPrikaz;
-static volatile bool     maPrikaz   = false;
-static volatile uint16_t posledniId = 0;
-static volatile bool     hotovo     = true;
+static volatile bool     maPrikaz      = false;
+static volatile uint16_t posledniId    = 0;
+static volatile bool     hotovo        = true;
+static volatile bool     velActive     = false;
+static volatile uint32_t velUntilMs    = 0;
+static volatile float    velLeftPct    = 0.0f;
+static volatile float    velRightPct   = 0.0f;
 
 // Odešle aktuální stav robota do LiDAR ESP32
 static void posliStav() {
@@ -41,21 +45,44 @@ static void taskUart(void*) {
     while (true) {
         if (prectiPrikaz(Serial1, rx)) {
             if (rx.prikaz == CMD_STOP) {
+                velActive  = false;
+                velLeftPct = 0.0f;
+                velRightPct = 0.0f;
                 requestMotionAbort();
                 stopMotors();
                 maPrikaz   = false;
                 posledniId = rx.id;
                 hotovo     = true;
+            } else if (rx.prikaz == CMD_RYCHLOSTI) {
+                // Plynulé ovládání L/R pro objíždění stěn do kruhu s bezpečnostním watchdogem
+                float wdMs = rx.rychlost;
+                if (wdMs < 80.0f)  wdMs = 80.0f;
+                if (wdMs > 600.0f) wdMs = 600.0f;
+                velLeftPct  = rb::clamp(rx.uhel, -100.0f, 100.0f);
+                velRightPct = rb::clamp(rx.vzdalenostMm, -100.0f, 100.0f);
+                velUntilMs  = millis() + (uint32_t)wdMs;
+                velActive   = true;
+                posledniId  = rx.id;
+                hotovo      = true;
+                setMotorsSpeedFloat(velLeftPct, velRightPct);
             } else if (rx.prikaz == CMD_NULUJ_UHEL) {
+                velActive = false;
                 gyroSetAngle(rx.uhel);
                 posledniId = rx.id;
                 hotovo     = true;
             } else if (rx.prikaz != CMD_NIC && hotovo) {
+                velActive      = false;
                 cekajiciPrikaz = rx;
                 posledniId     = rx.id;
                 hotovo         = false;
                 maPrikaz       = true;
             }
+        }
+
+        // Watchdog pro CMD_RYCHLOSTI: když ESP32 přestane posílat, okamžitě zastav!
+        if (velActive && (int32_t)(millis() - velUntilMs) >= 0) {
+            velActive = false;
+            stopMotors();
         }
 
         if (millis() - posledniTxMs >= 40) {

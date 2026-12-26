@@ -143,4 +143,73 @@ struct RawScanChunkPacket {
     RawLidarPt pts[RAW_CHUNK_MAX_PTS];
 };
 
+// ============================================================================
+//  Binární UDP stav pro blbot_viz.py (větev mod_blby_robot, port 3334)
+//  - Žádné pole, žádné kotvy, žádná mapa — jen detekované stěny (~17-47 cm),
+//    volné svíčky, stav stavového automatu a řízení oblouku kolem stěny!
+// ============================================================================
+#define BLBOT_WIFI_MAGIC      0x424C  // "BL"
+#define BLBOT_MAX_WALLS       10
+#define BLBOT_MAX_ROOM_WALLS  8
+#define BLBOT_MAX_CANDLES     6
+#define BLBOT_MAX_RAW_PREVIEW 144  // 1004 B celkem -> pořád 1 jediný UDP paket (< MTU)!
+
+struct BlbotWifiWall {
+    int16_t  x1, y1, x2, y2;
+    uint16_t lenMm;
+    uint8_t  pts;
+    uint8_t  flags; // bit 0 = hasCorner (L/U), bit 1 = isTarget
+};
+
+struct BlbotWifiCandle {
+    int16_t  x, y;
+    uint16_t distMm;
+    uint8_t  pts;
+    uint8_t  flags; // bit 0 = isTarget, bit 1 = isolated
+};
+
+struct BlbotWifiPacket {
+    uint16_t magic;            // 0x424C
+    uint8_t  state;            // BlbotState enum
+    uint8_t  targetType;       // 0=NONE, 1=WALL, 2=SOLO_CANDLE
+    uint8_t  rbcxOk;
+    uint8_t  gyroOk;
+    int8_t   orbitSide;        // -1 = střed vlevo (CCW), +1 = střed vpravo (CW)
+    uint8_t  sideCandleFound;
+    uint8_t  sideWallBlocked;
+    uint8_t  extinguishedCnt;
+    uint8_t  wallCount;
+    uint8_t  roomWallCount;
+    uint8_t  candleCount;
+    uint8_t  rawCount;
+    uint16_t scans;
+    uint16_t logSeq;
+    uint16_t maxRangeMm;
+
+    float    fps;
+    float    gyroDeg;
+    float    velLeftPct;
+    float    velRightPct;
+    float    orbitAccumDeg;
+    float    sideDistMm;
+    float    sideCandleAngDeg;
+    float    sideCandleDistMm;
+    float    targetX;
+    float    targetY;
+    float    targetDistMm;
+    float    targetAngDeg;
+
+    uint8_t  cornerValid;      // bit 0 = valid, bit 1 = isU (3 stěny), bit 2 = onOpenSide
+    int16_t  cornerVx, cornerVy;
+    int16_t  cornerCx, cornerCy;
+    int16_t  cornerWpx, cornerWpy;
+
+    BlbotWifiWall   walls[BLBOT_MAX_WALLS];
+    BlbotWifiWall   roomWalls[BLBOT_MAX_ROOM_WALLS];
+    BlbotWifiCandle candles[BLBOT_MAX_CANDLES];
+    int16_t         rawXY[BLBOT_MAX_RAW_PREVIEW * 2];
+
+    char lastLog[96];
+};
+
 #pragma pack(pop)

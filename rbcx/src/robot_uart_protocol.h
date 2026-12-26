@@ -24,7 +24,8 @@ enum Prikaz : uint8_t {
     CMD_JED_MM      = 3,   // popojeď rovně o 'vzdalenostMm' (+ dopředu, - dozadu)
     CMD_HASIT       = 4,   // hašení svíčky (kývání ±8°, později větrák)
     CMD_NULUJ_UHEL  = 5,   // nastav úhel gyroskopu na hodnotu 'uhel'
-    CMD_KALIBRUJ    = 6    // překalibruj gyroskop v klidu
+    CMD_KALIBRUJ    = 6,   // překalibruj gyroskop v klidu
+    CMD_RYCHLOSTI   = 7    // plynulá jízda obloukem: uhel=L%, vzdalenostMm=R%, rychlost=watchdog ms
 };
 
 #pragma pack(push, 1)
