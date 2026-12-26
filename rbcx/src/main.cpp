@@ -120,10 +120,20 @@ static void testOtaceni() {
 
 static void testMetr() {
     clearMotionAbort();
-    gyroBlinkYellowWait(2000, 150);
+    gyroBlinkYellowWait(1500, 120);
     man.leds().green(true);
     gyroReset();
-    forward_gyro(1000.0f, 100.0f, 0.0f);
+
+    // 1. 1 m rovne na plnou rychlost (100 % = 2500 tps)
+    forward_gyro(1000.0f, 100.0f, 0.0f); delay(300);
+    // 2. Rychle otaceni: +90°, -180°, +90°
+    turn_gyro(90.0f,  95.0f, 5000, +1);  delay(250);
+    turn_gyro(270.0f, 95.0f, 5000, -1);  delay(250);
+    turn_gyro(0.0f,   95.0f, 5000, +1);  delay(250);
+    // 3. Kratke popojizdeni (dojezd 20 cm + couvnuti 20 cm)
+    forward_gyro(200.0f,  75.0f, 0.0f);  delay(250);
+    backward_gyro(200.0f, 90.0f, 0.0f);
+
     man.leds().green(false);
     man.leds().yellow(true);
 }
