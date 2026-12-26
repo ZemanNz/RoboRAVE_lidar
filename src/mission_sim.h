@@ -384,9 +384,9 @@ public:
                 float fromCandDeg = bearingDeg(tc.x, tc.y, _pose.x, _pose.y);
                 float angErr = fabsf(angleDiff(fromCandDeg, tc.wallDeg));
 
-                // L-roh (2 stěny): pokud jsme uvnitř dobré 45° výseče (±22.5°, s rezervou 25°), vůbec nepřejížděj!
-                // Přesun na osu L-rohu proveď jen při velké odchylce (> 25° a > 170 mm) a max 1× na svíčku.
-                if (tc.type == TARGET_CORNER && dWp > 170.0f && angErr > 25.0f &&
+                // L-roh (2 stěny): pokud jsme uvnitř dobré 60° výseče (±30°, s rezervou 32°), vůbec nepřejížděj!
+                // Přesun na osu L-rohu proveď jen při velké odchylce (> 32° a > 170 mm) a max 1× na svíčku.
+                if (tc.type == TARGET_CORNER && dWp > 170.0f && angErr > 32.0f &&
                     _candles[_target].wpRealignCount < 1) {
                     _candles[_target].wpRealignCount++;
                     float wx, wy;
@@ -527,11 +527,11 @@ public:
                 wc.y = constrain(cy, 50.0f, _fieldH - 50.0f);
                 wc.type = st.type;
                 if (st.type != TARGET_SOLO) {
-                    // 45° výseč (±22.5°): pokud je nová šipka pořád v té samé dobré výseči a typ se nezměnil,
+                    // 60° výseč (±30°): pokud je nová šipka pořád v té samé dobré výseči a typ se nezměnil,
                     // waypointem nehýbeme — robot tak neoverthinkuje a nepopojíždí sem a tam po 5 cm!
                     float dirDeg = bearingDeg(cx, cy, wpx, wpy);
                     float dAngWp = wc.fixedWp ? fabsf(angleDiff(dirDeg, wc.wallDeg)) : 180.0f;
-                    bool keepWp = wc.fixedWp && !typeChanged && (dAngWp <= 22.5f) && (wpShift <= 140.0f);
+                    bool keepWp = wc.fixedWp && !typeChanged && (dAngWp <= 30.0f) && (wpShift <= 160.0f);
                     if (!keepWp) {
                         float dirRad = dirDeg * (float)M_PI / 180.0f;
                         wc.wallDeg = dirDeg;
@@ -1551,7 +1551,31 @@ private:
             float wx, wy;
             waypointFor(best, wx, wy);
             strcpy(_lastCmd, "- (jen výpočet)");
-            if (_hasVia) {
+
+            // Pokud už jsme u vybrané svíčky v dobrém dosahu (20–52 cm) a uvnitř dobré 60° výseče (±30°)
+            // bez stěny v cestě, zbytečně necouváme na šipku 38 cm — rovnou se natočíme na svíčku!
+            const WorldCandle& bc = _candles[best];
+            float dCand = hypotf(bc.x - _pose.x, bc.y - _pose.y);
+            bool directOk = (dCand >= 200.0f && dCand <= 520.0f);
+            float angFromCand = bearingDeg(bc.x, bc.y, _pose.x, _pose.y);
+            float angErr = bc.fixedWp ? fabsf(angleDiff(angFromCand, bc.wallDeg)) : 0.0f;
+            if (directOk && bc.fixedWp && angErr > 30.0f) directOk = false;
+            if (directOk) {
+                for (int w = 0; w < _wallCount; w++) {
+                    if (segSegDist(_pose.x, _pose.y, bc.x, bc.y,
+                                   _walls[w].x1, _walls[w].y1, _walls[w].x2, _walls[w].y2) < 115.0f) {
+                        directOk = false;
+                        break;
+                    }
+                }
+            }
+
+            if (directOk) {
+                _hasVia = false;
+                logf("[%d] VÝBĚR: svíčka #%d (%s) – už jsem v dobrém dosahu (%.0f mm, odchylka %.0f°), mířím rovnou na svíčku!",
+                     _stepNo, bc.id, typeName(bc.type), dCand, angErr);
+                _state = State::TURN_TO_CANDLE;
+            } else if (_hasVia) {
                 float d1 = hypotf(_viaX - _pose.x, _viaY - _pose.y);
                 float d2 = hypotf(wx - _viaX, wy - _viaY);
                 logf("[%d] VÝBĚR: svíčka #%d (%s) – stěna v cestě, objížďka přes VIA (%.0f, %.0f), celkem %.0f mm.",
