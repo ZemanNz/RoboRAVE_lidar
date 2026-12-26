@@ -687,9 +687,9 @@ static void provedPresnyDojezdNaSvicku(const Sim::Action& a) {
         akt = mk;
     }
 
-    // 2. Dojezd přesně na 280 mm od středu svíčky (s antikolizním stopem na 185 mm!)
+    // 2. Dojezd přesně na 280 mm od středu svíčky (ignoruj drobné < 3 cm posuny sem a tam!)
     float jizdaMm = akt.distStredMm - Sim::EXTINGUISH_DIST_MM;
-    if (fabsf(jizdaMm) >= 15.0f) {
+    if (fabsf(jizdaMm) >= 30.0f) {
         uint16_t did = posliDoRbcx(CMD_JED_MM, 0.0f, jizdaMm, a.speedPct);
         bool kolize = false;
         float prekMm = 0.0f;

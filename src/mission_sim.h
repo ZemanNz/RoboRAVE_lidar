@@ -381,10 +381,10 @@ public:
                 float fromCandDeg = bearingDeg(tc.x, tc.y, _pose.x, _pose.y);
                 float angErr = fabsf(angleDiff(fromCandDeg, tc.wallDeg));
 
-                // L-roh (2 stěny): pokud jsme přijeli z 1-stěnového směru (~45° mimo osu L-rohu),
-                // slušně přejedeme na správný 45° nájezdový bod bez započtení kolize (max 2× na svíčku).
-                if (tc.type == TARGET_CORNER && dWp > 140.0f && angErr > 25.0f &&
-                    _candles[_target].wpRealignCount < 2) {
+                // L-roh (2 stěny): pokud jsme uvnitř dobré 45° výseče (±22.5°, s rezervou 25°), vůbec nepřejížděj!
+                // Přesun na osu L-rohu proveď jen při velké odchylce (> 25° a > 170 mm) a max 1× na svíčku.
+                if (tc.type == TARGET_CORNER && dWp > 170.0f && angErr > 25.0f &&
+                    _candles[_target].wpRealignCount < 1) {
                     _candles[_target].wpRealignCount++;
                     float wx, wy;
                     waypointFor(_target, wx, wy);
@@ -524,13 +524,18 @@ public:
                 wc.y = constrain(cy, 50.0f, _fieldH - 50.0f);
                 wc.type = st.type;
                 if (st.type != TARGET_SOLO) {
-                    // Vynucení plného poloměru 380 mm po otevřeném směru (aby se waypoint nikdy nevtáhl dovnitř kruhu!)
+                    // 45° výseč (±22.5°): pokud je nová šipka pořád v té samé dobré výseči a typ se nezměnil,
+                    // waypointem nehýbeme — robot tak neoverthinkuje a nepopojíždí sem a tam po 5 cm!
                     float dirDeg = bearingDeg(cx, cy, wpx, wpy);
-                    float dirRad = dirDeg * (float)M_PI / 180.0f;
-                    wc.wallDeg = dirDeg;
-                    wc.wpx = constrain(wc.x + sinf(dirRad) * WAYPOINT_DIST_MM, 60.0f, _fieldW - 60.0f);
-                    wc.wpy = constrain(wc.y + cosf(dirRad) * WAYPOINT_DIST_MM, 60.0f, _fieldH - 60.0f);
-                    wc.fixedWp = true;
+                    float dAngWp = wc.fixedWp ? fabsf(angleDiff(dirDeg, wc.wallDeg)) : 180.0f;
+                    bool keepWp = wc.fixedWp && !typeChanged && (dAngWp <= 22.5f) && (wpShift <= 140.0f);
+                    if (!keepWp) {
+                        float dirRad = dirDeg * (float)M_PI / 180.0f;
+                        wc.wallDeg = dirDeg;
+                        wc.wpx = constrain(wc.x + sinf(dirRad) * WAYPOINT_DIST_MM, 60.0f, _fieldW - 60.0f);
+                        wc.wpy = constrain(wc.y + cosf(dirRad) * WAYPOINT_DIST_MM, 60.0f, _fieldH - 60.0f);
+                        wc.fixedWp = true;
+                    }
                 } else {
                     wc.fixedWp = false;
                 }
