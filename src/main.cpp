@@ -195,11 +195,15 @@ enum AutoMissionState : uint8_t {
     AUTO_WAIT_START,
     AUTO_RUNNING
 };
-static AutoMissionState autoState       = AUTO_IDLE;
-static uint32_t         autoStartMs     = 0;
-static uint32_t         autoLastStepMs  = 0;
-static bool             prevStartBtn    = false;
-static uint32_t         lastBtnEdgeMs   = 0;
+static AutoMissionState autoState        = AUTO_IDLE;
+static uint32_t         autoStartMs      = 0;
+static uint32_t         autoLastStepMs   = 0;
+static uint32_t         autoBtnDownMs    = 0;
+static uint32_t         autoBtnIdleMs    = 0;
+static bool             autoBtnArmed     = false; // musí být nejprve puštěno po startu ESP32 (žádný ghost-run!)
+static bool             autoBtnTriggered = false;
+static uint32_t         lastBtnEdgeMs    = 0;
+static bool             bootStopSent     = false;
 
 // ---- Komunikace s RBCX (dvě jednoduché struktury) ----
 static StavPacket stav;
@@ -1074,14 +1078,47 @@ static void spustiSimPrikaz(const char* cmd) {
 }
 
 static void obsluzAutonomniStart() {
-    bool btnNow = (rbcxPripojeno() && stav.btnRight) || (digitalRead(BOOT_BTN_PIN) == LOW);
     uint32_t now = millis();
-    bool pressedEdge = (btnNow && !prevStartBtn && (now - lastBtnEdgeMs) > 400);
-    prevStartBtn = btnNow;
+
+    // Při startu ESP32 (bez restartu RBCX) pošli 1× STOP, aby RBCX nedojíždělo starý příkaz!
+    if (!bootStopSent && rbcxPripojeno()) {
+        posliDoRbcx(CMD_STOP);
+        bootStopSent = true;
+        Serial.println(F("# [INIT] Poslan uvodni CMD_STOP do RBCX (ochrana proti ghost-runu)"));
+    }
+
+    bool btnNow = (rbcxPripojeno() && stav.btnRight) || (digitalRead(BOOT_BTN_PIN) == LOW);
+
+    // Ochrana po restartu ESP32: ignoruj první 2,5 s a nejprve vyžaduj tlačítko puštěné >= 300 ms
+    if (!autoBtnArmed) {
+        if (now < 2500 || btnNow) {
+            autoBtnIdleMs = 0;
+            return;
+        }
+        if (autoBtnIdleMs == 0) autoBtnIdleMs = now;
+        if (now - autoBtnIdleMs >= 300) {
+            autoBtnArmed = true;
+        }
+        return;
+    }
+
+    // Debounce stisku (>= 60 ms stabilně stisknuté -> 1 čistá hrana)
+    bool pressedEdge = false;
+    if (btnNow) {
+        if (autoBtnDownMs == 0) autoBtnDownMs = now;
+        if (!autoBtnTriggered && (now - autoBtnDownMs >= 60) && (now - lastBtnEdgeMs > 500)) {
+            pressedEdge = true;
+            autoBtnTriggered = true;
+            lastBtnEdgeMs = now;
+        }
+    } else {
+        autoBtnDownMs = 0;
+        autoBtnTriggered = false;
+    }
+
     if (pressedEdge) {
-        lastBtnEdgeMs = now;
         if (autoState != AUTO_IDLE) {
-            // Druhý stisk během běhu = okamžitý nouzový STOP
+            // Druhý stisk během přípravy/běhu = okamžitý nouzový STOP
             autoState = AUTO_IDLE;
             posliDoRbcx(CMD_STOP);
             sim.addLog("AUTONOMNÍ MISE: ZASTAVENO tlačítkem!");
@@ -1089,37 +1126,57 @@ static void obsluzAutonomniStart() {
             odesliSimStavTed(true);
             return;
         }
-        // Nový autonomní start bez simulátoru: počkáme 1 s (až se ustálí pole + svíčky) a vyjedeme!
+        // Nový autonomní start: zastavit, resetovat mapu, zpomalit na 3 Hz HD a nasbírat čisté skeny!
+        posliDoRbcx(CMD_STOP);
         simMode = true;
         freeLocMode = false;
+        autoFov = true;
+        autoLidarHz = true;
+        config.fov_limited = true;
+        resetujSjednocenouDetekci(true);
+        gyroZeroed = false;
+        lidar.setScanHz(3, true);
+        spustiSimPrikaz("SIM MODE LIDAR");
+        spustiSimPrikaz("SIM SCALE 1.0");
+        spustiSimPrikaz("SIM ROBOT 1");
+
         autoState = AUTO_WAIT_START;
         autoStartMs = now;
-        sim.addLog("AUTONOMNÍ START: čekám 1 s na ustálení pole a svíček...");
-        Serial.println(F("# [AUTO] START tlacitkem - cekam 1 s..."));
+        sim.addLog("AUTONOMNÍ START: zpomaleno na 3 Hz HD — sbírám čisté skeny pole a svíček...");
+        Serial.println(F("# [AUTO] START tlacitkem -> 3 Hz HD, cekam na ustaleni pole a svicek..."));
         odesliSimStavTed(true);
         return;
     }
 
     if (autoState == AUTO_WAIT_START) {
         uint32_t elapsed = now - autoStartMs;
-        bool ready = (fieldDet && (fieldDet->isLocked() || fieldDet->lastFit().valid) &&
-                      anchorTrk.itemCount() >= 1 && anchorTrk.totalUpdates() >= 4);
-        if (elapsed >= 1000 && (ready || elapsed >= 2800)) {
-            spustiSimPrikaz("SIM MODE LIDAR");
-            spustiSimPrikaz("SIM SCALE 1.0");
-            spustiSimPrikaz("SIM ROBOT 1");
+        bool lidarReady = !lidar.isSpeedSwitching() && (elapsed >= 2500);
+        bool fullReady  = lidarReady && fieldDet && fieldDet->isLocked() &&
+                          anchorTrk.itemCount() >= 2 && anchorTrk.totalUpdates() >= 8;
+        bool fallbackOk = lidarReady && (elapsed >= 9500) &&
+                          fieldDet && (fieldDet->isLocked() || fieldDet->lastFit().valid) &&
+                          anchorTrk.itemCount() >= 1 && anchorTrk.totalUpdates() >= 5;
+
+        if (fullReady || fallbackOk) {
             spustiSimPrikaz("SIM SNAP");
-            if (sim.candleCount() <= 0) {
+            if (!sim.lastSnapOk() || sim.candleCount() <= 0) {
                 autoState = AUTO_IDLE;
-                sim.addLog("AUTONOMNÍ START: nevidím žádnou svíčku – mise zrušena!");
-                Serial.println(F("# [AUTO] Zadna svicka nenalezena, zruseno."));
+                sim.addLog("AUTONOMNÍ START: SNAPSHOT selhal nebo nevidím svíčku – mise zrušena!");
+                Serial.println(F("# [AUTO] SNAPSHOT selhal / 0 svicek, zruseno."));
                 odesliSimStavTed(true);
                 return;
             }
             autoState = AUTO_RUNNING;
-            autoLastStepMs = now;
-            Serial.printf("# [AUTO] SNAPSHOT hotov (%d svicek) -> VYJIZDIM!\n", sim.candleCount());
-            sim.addLog("AUTONOMNÍ MISE: SNAPSHOT hotov -> jedu samostatně!");
+            autoLastStepMs = millis() + 200; // krátká pauza pro čistý reset gyra a rozběh 6 Hz
+            Serial.printf("# [AUTO] SNAPSHOT hotov (%d svicek, %lu skenu, pole=%s) -> VYJIZDIM!\n",
+                          sim.candleCount(), (unsigned long)anchorTrk.totalUpdates(),
+                          fieldDet->isLocked() ? "LOCK" : "VALID");
+            sim.addLog("AUTONOMNÍ MISE: 3 Hz HD SNAPSHOT hotov -> přepínám na 6 Hz a vyjíždím!");
+            odesliSimStavTed(true);
+        } else if (elapsed >= 12000) {
+            autoState = AUTO_IDLE;
+            sim.addLog("AUTONOMNÍ START: timeout (nepodařilo se ustálit pole/svíčky) – zrušeno!");
+            Serial.println(F("# [AUTO] Timeout ustaleni pole/svicek, zruseno."));
             odesliSimStavTed(true);
         }
         return;
@@ -1133,7 +1190,7 @@ static void obsluzAutonomniStart() {
             odesliSimStavTed(true);
             return;
         }
-        if (now - autoLastStepMs >= 120) {
+        if ((int32_t)(now - autoLastStepMs) >= 250) {
             spustiSimPrikaz("SIM STEP");
             autoLastStepMs = millis();
             odesliSimStavTed(true);
