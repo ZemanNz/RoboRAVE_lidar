@@ -21,7 +21,9 @@ constexpr float LEFT_WHEEL_DIAMETER_MM  = 68.0f;
 constexpr float RIGHT_WHEEL_DIAMETER_MM = 68.3f;
 constexpr float WHEEL_BASE_MM           = 225.0f;    // 22.5 cm rozteč kol
 constexpr float PREVOD_MOTORU           = 1983.3f;   // tiků na 1 otáčku kola (RBCX-VYSKOV-25: 1983.3)
-constexpr float MOTOR_MAX_TICKS_PER_SEC = 5200.0f;
+// Naše motory mají převod 1983.3 tiků/ot. (Cheesecake má 905.95 -> při 5200 jel 2.2× rychleji!)
+// Zvednuto na 7500 tiků/s (~0.81 m/s) + silná PD korekce, která srovná případnou saturaci slabšího motoru.
+constexpr float MOTOR_MAX_TICKS_PER_SEC = 7500.0f;
 
 constexpr float WHEEL_CIRCUMFERENCE_LEFT_MM  = 3.14159265f * LEFT_WHEEL_DIAMETER_MM;
 constexpr float WHEEL_CIRCUMFERENCE_RIGHT_MM = 3.14159265f * RIGHT_WHEEL_DIAMETER_MM;
@@ -354,6 +356,11 @@ inline void move_straight_gyro(float mm, float speed, float target_heading = glo
     unsigned long start_time = millis();
     float left_pos = 0.0f;
     float right_pos = 0.0f;
+    float prev_left_pos = 0.0f;
+    float prev_right_pos = 0.0f;
+    unsigned long prev_tps_ms = start_time;
+    float max_left_tps = 0.0f;
+    float max_right_tps = 0.0f;
     float filtered_correction = 0.0f;
 
     Serial.printf("[GyroDrive] Start: %.0f mm | Speed: %.0f%% | TargetHeading: %.1f° | StartAngle: %.2f°\n",
@@ -380,6 +387,19 @@ inline void move_straight_gyro(float mm, float speed, float target_heading = glo
         float real_pos_mm = (avg_ticks / PREVOD_MOTORU) * WHEEL_CIRCUMFERENCE_AVG_MM;
         motionLastDistMm() = real_pos_mm * speed_sign;
 
+        // Diagnostika reálných maximálních tiků/s každého motoru
+        unsigned long t_tps = millis();
+        if (t_tps - prev_tps_ms >= 80) {
+            float dt_s = (float)(t_tps - prev_tps_ms) / 1000.0f;
+            float ltps = std::abs(left_pos - prev_left_pos) / dt_s;
+            float rtps = std::abs(right_pos - prev_right_pos) / dt_s;
+            if (ltps > max_left_tps) max_left_tps = ltps;
+            if (rtps > max_right_tps) max_right_tps = rtps;
+            prev_left_pos = left_pos;
+            prev_right_pos = right_pos;
+            prev_tps_ms = t_tps;
+        }
+
         if (avg_ticks >= target_ticks || real_pos_mm >= real_target_mm) {
             break;
         }
@@ -404,7 +424,11 @@ inline void move_straight_gyro(float mm, float speed, float target_heading = glo
 
         float current_speed = std::min(speed_accel, speed_decel);
 
-        float correction = computeSmoothGyroCorrection(target_heading, filtered_correction, 0.45f, 0.04f, 6.0f);
+        // Silnější PD korekce pro přímou jízdu i na 95-100 % (když jeden motor narazí na strop, rychlejší kolo přibrzdí)
+        float kp_use = (abs_target_speed >= 70.0f) ? 1.15f : 0.65f;
+        float kd_use = (abs_target_speed >= 70.0f) ? 0.08f : 0.04f;
+        float max_c  = (abs_target_speed >= 70.0f) ? 18.0f : 9.0f;
+        float correction = computeSmoothGyroCorrection(target_heading, filtered_correction, kp_use, kd_use, max_c);
         if (reverse) {
             correction = -correction;
         }
@@ -414,9 +438,9 @@ inline void move_straight_gyro(float mm, float speed, float target_heading = glo
 
         if (current_speed > 50.0f) {
             if (correction < 0.0f) {
-                speed_l += 2.0f * correction;
+                speed_l = std::max(0.0f, speed_l + 2.0f * correction);
             } else {
-                speed_r -= 2.0f * correction;
+                speed_r = std::max(0.0f, speed_r - 2.0f * correction);
             }
         } else {
             speed_l += correction;
@@ -427,9 +451,10 @@ inline void move_straight_gyro(float mm, float speed, float target_heading = glo
     }
 
     stopMotors();
-    Serial.printf("[GyroDrive] Finished: Angle: %.2f° (Target: %.1f°, Err: %+.2f°)\n",
+    Serial.printf("[GyroDrive] Finished: Angle: %.2f° (Target: %.1f°, Err: %+.2f°) | maxTPS L=%.0f R=%.0f\n",
                   gyroGetAngle360(), normalizeAngle360(target_heading),
-                  gyroAngleDiff(target_heading, gyroGetAngle()));
+                  gyroAngleDiff(target_heading, gyroGetAngle()),
+                  max_left_tps, max_right_tps);
 }
 
 inline void forward_gyro(float mm, float speed = 45.0f, float target_heading = global_heading) {
