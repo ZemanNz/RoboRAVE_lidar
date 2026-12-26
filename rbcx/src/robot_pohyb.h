@@ -21,9 +21,9 @@ constexpr float LEFT_WHEEL_DIAMETER_MM  = 68.0f;
 constexpr float RIGHT_WHEEL_DIAMETER_MM = 68.3f;
 constexpr float WHEEL_BASE_MM           = 225.0f;    // 22.5 cm rozteč kol
 constexpr float PREVOD_MOTORU           = 1983.3f;   // tiků na 1 otáčku kola (RBCX-VYSKOV-25: 1983.3)
-// Naše motory mají převod 1983.3 tiků/ot. (Cheesecake má 905.95 -> při 5200 jel 2.2× rychleji!)
-// Zvednuto na 7500 tiků/s (~0.81 m/s) + silná PD korekce, která srovná případnou saturaci slabšího motoru.
-constexpr float MOTOR_MAX_TICKS_PER_SEC = 7500.0f;
+// Změřeno na robotovi (7.82 V, RAW PWM 100 % i speed(7500)): L = 2569 tps, R = 2769 tps (~78–84 RPM).
+// Nastaveno na 2500 tps (97 % maxima slabšího levého motoru) -> maximální možná rychlost BEZ saturace a uhýbání doleva!
+constexpr float MOTOR_MAX_TICKS_PER_SEC = 2500.0f;
 
 constexpr float WHEEL_CIRCUMFERENCE_LEFT_MM  = 3.14159265f * LEFT_WHEEL_DIAMETER_MM;
 constexpr float WHEEL_CIRCUMFERENCE_RIGHT_MM = 3.14159265f * RIGHT_WHEEL_DIAMETER_MM;
@@ -214,10 +214,11 @@ inline void turn_gyro(float target_global_angle, float speed = 20.0f, uint32_t t
 
     float continuous_target = start_angle + delta_angle;
 
-    // Externí MPU-6050/6500 má rozsah ±2000 deg/s -> můžeme bezpečně otáčet až na 50 %
+    // MOTOR_MAX_TICKS_PER_SEC je zkalibrován na reálný strop motorů (2500 tps),
+    // takže pro otočení můžeme využít až 100 % jejich skutečné rychlosti.
     float max_speed = std::abs(speed);
-    if (max_speed > 50.0f) {
-        max_speed = 50.0f;
+    if (max_speed > 100.0f) {
+        max_speed = 100.0f;
     }
 
     float min_speed = 4.5f;
