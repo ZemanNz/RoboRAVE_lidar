@@ -288,6 +288,8 @@ public:
 
     bool isDone() const { return _state == State::DONE; }
     int  candleCount() const { return _candleCount; }
+    bool isModeLidar() const { return _mode == Mode::LIDAR; }
+    bool lastSnapOk() const { return _lastSnapOk; }
 
     // Započítá zaseknutí u aktuální cílové svíčky; při 5. zaseknutí svíčku vyřadí, pojede k jiné a bude hledat novou!
     void recordTargetStuck(const char* reason) {
@@ -877,6 +879,7 @@ private:
     WorldWall _walls[MAX_WALLS];
     int _wallCount = 0;
     bool _wallsFromLidar = false;
+    bool _lastSnapOk     = false;
 
     TargetDetail _live[MAX_CANDLES];
     int _liveCount = 0;
@@ -1269,6 +1272,7 @@ private:
     }
 
     void snapshot() {
+        _lastSnapOk = false;
         if (_mode != Mode::LIDAR) { logf("SNAPSHOT funguje jen v režimu LIDAR."); return; }
 
         // SNAPSHOT bere odfiltrované a ustálené cíle z kumulativní statické mapy (GlobalFieldMap)
@@ -1320,6 +1324,7 @@ private:
              _start.x, _start.y, _start.h,
              _fieldEnv == 2 ? "MÍSTNOST" : (_fieldEnv == 3 ? "OBÁLKA/BOTY" : "VOLNO"),
              _fieldConf * 100.0f);
+        _lastSnapOk = true;
         logf("SNAPSHOT ze statické mapy: %d svíček, %d stěn | kotvy %s (%d párů, skenů %lu).",
              _candleCount, _wallCount,
              _anchorsLocked ? "ZAMČENY" : "čekají",

@@ -213,7 +213,7 @@ static void aktualizujStavRbcx() {
 }
 
 static bool rbcxPripojeno() {
-    return posledniStavMs > 0 && (millis() - posledniStavMs < 500);
+    return posledniStavMs > 0 && (millis() - posledniStavMs < 1500);
 }
 
 static uint16_t posliDoRbcx(uint8_t prikaz, float uhel = 0, float mm = 0, float rychlost = 0) {
@@ -579,6 +579,7 @@ static void vyresPrekazkuAPreplanuj(float prekazkaMm) {
     uint32_t t0 = millis();
     while (millis() - t0 < 250) {
         lidar.update(config);
+        aktualizujStavRbcx();
         if (lidar.hasNewScan()) {
             int raw = lidar.getCompletedScan(scanPoints, MAX_LIDAR_POINTS);
             vzaduVolno = !jePrekazkaZaRobotem(scanPoints, raw, 210.0f, 145.0f);
@@ -608,7 +609,7 @@ static void provedPresnyDojezdNaSvicku(const Sim::Action& a) {
     char msg[140];
     // Drž virtuální pozici na skutečném výchozím místě, dokud robot opravdu nepopojede
     sim.applyRealMotion(CMD_JED_MM, 0.0f, stav.uhel, stav.gyroOk);
-    SvickaMereni akt = zmerSvickuStabilne(lidar, scanPoints, config, 3, true, 1500);
+    SvickaMereni akt = zmerSvickuStabilne(lidar, scanPoints, config, 3, true, 1500, aktualizujStavRbcx);
 
     // Ochrana: v jízdním koridoru před svíčkou stojí stěna -> NEBOURAT, aktualizovat mapu a objet!
     if (akt.blokovanoStenou) {
@@ -654,7 +655,7 @@ static void provedPresnyDojezdNaSvicku(const Sim::Action& a) {
         sim.applyRealMotion(CMD_OTOC_O, 0.0f, stav.uhel, stav.gyroOk);
         if (!cekejNaPauzu(50)) return;
 
-        SvickaMereni mk = zmerSvickuStabilne(lidar, scanPoints, config, 3, true, 1500);
+        SvickaMereni mk = zmerSvickuStabilne(lidar, scanPoints, config, 3, true, 1500, aktualizujStavRbcx);
         if (mk.blokovanoStenou) {
             obnovMapuPoZastaveni();
             sim.triggerReplan("Po dotočení zjištěna stěna před svíčkou – přeplánuji nájezd!");
@@ -689,13 +690,13 @@ static void provedPresnyDojezdNaSvicku(const Sim::Action& a) {
     }
 
     // 3. Rychlá kontrola po dojezdu + případné jemné srovnání úhlu
-    SvickaMereni mPo = zmerSvickuStabilne(lidar, scanPoints, config, 3, true, 1500);
+    SvickaMereni mPo = zmerSvickuStabilne(lidar, scanPoints, config, 3, true, 1500, aktualizujStavRbcx);
     if (mPo.nalezena && fabsf(mPo.uhelDeg) > 3.0f && fabsf(mPo.uhelDeg) <= 40.0f) {
         uint16_t fid = posliDoRbcx(CMD_OTOC_O, mPo.uhelDeg, 0.0f, Sim::TURN_SPEED_PCT);
         if (!cekejNaHotovo(fid)) return;
         sim.applyRealMotion(CMD_OTOC_O, 0.0f, stav.uhel, stav.gyroOk);
         if (!cekejNaPauzu(50)) return;
-        SvickaMereni mFin = zmerSvickuStabilne(lidar, scanPoints, config, 2, true, 1000);
+        SvickaMereni mFin = zmerSvickuStabilne(lidar, scanPoints, config, 2, true, 1000, aktualizujStavRbcx);
         if (mFin.nalezena) mPo = mFin;
     }
 
@@ -803,8 +804,8 @@ static void zpracujRadekPc(char* line) {
         } else {
             bool isReset = (strcmp(line, "SIM RESET") == 0 || strncmp(line, "SIM PLACE", 9) == 0);
             bool isSnap  = (strcmp(line, "SIM SNAP") == 0);
-            if (isSnap) {
-                // Při SNAPSHOTu zamkni pole i kotvy ze sjednoceného trackeru
+            if (isSnap && sim.isModeLidar()) {
+                // Při SNAPSHOTu (jen v režimu LIDAR) exportuj/zamkni pole i kotvy ze sjednoceného trackeru
                 if (fieldDet && !fieldDet->isLocked() && fieldDet->lastFit().valid) {
                     fieldDet->lockNow();
                     const fd::FieldFit& ff = fieldDet->lockedFit();
@@ -815,19 +816,10 @@ static void zpracujRadekPc(char* line) {
                     anchorTrk.setInitialPose(ff.robot_x_mm, ff.robot_y_mm, startH);
                 }
                 if (!anchorTrk.isLocked()) anchorTrk.lock();
-                if (rbcxPripojeno()) {
-                    posliDoRbcx(CMD_NULUJ_UHEL, 0.0f);
-                    gyroZeroed = true;
-                }
                 if (fieldDet && (fieldDet->isLocked() || fieldDet->lastFit().valid)) {
                     const fd::FieldFit& sf = fieldDet->isLocked() ? fieldDet->lockedFit() : fieldDet->lastFit();
                     int cCnt = anchorTrk.exportStartRelTargets(sf, confirmedMapTargets, MAX_DETECTED_BOXES, 3);
                     aktualizujStatickouMapuVSim(cCnt);
-                }
-                if (autoLidarHz) {
-                    if (lidar.setScanHz(6)) {
-                        sim.addLog("LiDAR přepnut z 3 Hz (HD start) -> 6 Hz (svižná jízda + antikolize).");
-                    }
                 }
             }
             if (strncmp(line, "SIM LIDAR_HZ ", 13) == 0) {
@@ -852,6 +844,15 @@ static void zpracujRadekPc(char* line) {
             if (sim.handleLine(line)) {
                 resetujSjednocenouDetekci(false);
                 gyroZeroed = false;
+            }
+            if (isSnap && sim.lastSnapOk()) {
+                if (rbcxPripojeno()) {
+                    posliDoRbcx(CMD_NULUJ_UHEL, 0.0f);
+                    gyroZeroed = true;
+                }
+                if (autoLidarHz && lidar.setScanHz(6)) {
+                    sim.addLog("LiDAR přepnut z 3 Hz (HD start) -> 6 Hz (svižná jízda + antikolize).");
+                }
             }
             if (isReset) {
                 autoState = AUTO_IDLE;

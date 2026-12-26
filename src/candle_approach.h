@@ -168,7 +168,8 @@ inline SvickaMereni zmerSvickuStabilne(D200Driver& lidar,
                                        const FilterConfig& baseCfg,
                                        int cilSkenu = 3,
                                        bool zahoditPrvni = true,
-                                       uint32_t timeoutMs = 1500) {
+                                       uint32_t timeoutMs = 1500,
+                                       void (*pollFn)() = nullptr) {
     FilterConfig coneCfg = baseCfg;
     coneCfg.min_range_mm  = 130.0f;
     coneCfg.max_range_mm  = 1000.0f;
@@ -181,6 +182,7 @@ inline SvickaMereni zmerSvickuStabilne(D200Driver& lidar,
         uint32_t td = millis();
         while (millis() - td < 350) {
             lidar.update(coneCfg);
+            if (pollFn) pollFn();
             if (lidar.hasNewScan()) {
                 lidar.getCompletedScan(scanBuf, MAX_LIDAR_POINTS);
                 break;
@@ -199,6 +201,7 @@ inline SvickaMereni zmerSvickuStabilne(D200Driver& lidar,
 
     while (cnt < cilSkenu && millis() - t0 < timeoutMs) {
         lidar.update(coneCfg);
+        if (pollFn) pollFn();
         if (lidar.hasNewScan()) {
             int raw = lidar.getCompletedScan(scanBuf, MAX_LIDAR_POINTS);
             int valid = 0;
