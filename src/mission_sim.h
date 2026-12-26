@@ -383,7 +383,7 @@ public:
 
                 // L-roh (2 stěny): pokud jsme přijeli z 1-stěnového směru (~45° mimo osu L-rohu),
                 // slušně přejedeme na správný 45° nájezdový bod bez započtení kolize (max 2× na svíčku).
-                if (tc.type == TARGET_CORNER && dWp > 160.0f && angErr > 28.0f &&
+                if (tc.type == TARGET_CORNER && dWp > 140.0f && angErr > 25.0f &&
                     _candles[_target].wpRealignCount < 2) {
                     _candles[_target].wpRealignCount++;
                     float wx, wy;

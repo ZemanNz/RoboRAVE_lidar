@@ -815,9 +815,13 @@ public:
                 if (wallsClear && curW >= 2) {
                     it.l_confirm_hits += (isClose ? 2 : 1);
                 }
+                // Zblízka (<= 1.15 m) rychle utlumíme staré hlasy z dálky, ať se L-roh potvrdí hned na 1. zastávce!
+                bool isVeryClose = (dCurr <= 1150.0f);
                 if (isClose || !it.confirmed_l) {
-                    for (int k = 0; k < 3; ++k) it.wall_votes[k] *= 0.90f;
-                    float gain = (isClose ? 1.6f : 0.75f) * (t.candle_seen ? 1.2f : 0.85f);
+                    float decay = isVeryClose ? 0.72f : 0.90f;
+                    for (int k = 0; k < 3; ++k) it.wall_votes[k] *= decay;
+                    float baseGain = isVeryClose ? 2.8f : (isClose ? 1.6f : 0.75f);
+                    float gain = baseGain * (t.candle_seen ? 1.2f : 0.85f);
                     it.wall_votes[curW] += gain;
                 }
                 int bestW = 0;

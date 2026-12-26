@@ -541,9 +541,23 @@ static void obnovMapuPoZastaveni(int targetScans = 9, uint32_t timeoutMs = 2000)
     if (lidar.getTargetHz() <= 3 && targetScans > 5) targetScans = 5;
     if (lidar.isSpeedSwitching() && timeoutMs < 2600) timeoutMs = 2600;
 
+    // Krátké ustálení po zabrzdění + zahození prvního rozjetého skenu,
+    // aby se L-roh rozpoznal čistě už na 1. zastávce bez 3× popojíždění!
+    if (!cekejNaPauzu(120)) return;
+    if (lidar.hasNewScan()) lidar.getCompletedScan(scanPoints, MAX_LIDAR_POINTS);
+    uint32_t tDrop = millis();
+    while (millis() - tDrop < 320) {
+        lidar.update(config);
+        aktualizujStavRbcx();
+        if (lidar.hasNewScan()) {
+            lidar.getCompletedScan(scanPoints, MAX_LIDAR_POINTS);
+            break;
+        }
+        delay(2);
+    }
+
     int fresh = 0;
     uint32_t t0 = millis();
-    if (lidar.hasNewScan()) lidar.getCompletedScan(scanPoints, MAX_LIDAR_POINTS);
 
     while (fresh < targetScans && millis() - t0 < timeoutMs) {
         lidar.update(config);

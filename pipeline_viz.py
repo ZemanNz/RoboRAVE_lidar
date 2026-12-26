@@ -145,12 +145,14 @@ class AnchorTracker:
                 if walls_clear and cur_w >= 2:
                     it["l_confirm_hits"] = it.get("l_confirm_hits", 0) + (2 if is_close else 1)
 
-                # Exponenciální hlasování o počtu stěn (vážené blízkostí!)
+                # Exponenciální hlasování o počtu stěn (zblízka <= 1.15 m výrazně přebijí starý pohled z dálky!)
+                is_very_close = d_curr <= 1150.0
                 votes = it.setdefault("wall_votes", {0: 0.0, 1: 0.0, 2: 0.0, 3: 0.0})
                 if is_close or not it.get("confirmed_l", False):
+                    decay = 0.72 if is_very_close else 0.90
                     for k_v in votes:
-                        votes[k_v] *= 0.90
-                    w_gain = (1.6 if is_close else 0.75) * (1.2 if t.candle_seen else 0.85)
+                        votes[k_v] *= decay
+                    w_gain = (2.8 if is_very_close else (1.6 if is_close else 0.75)) * (1.2 if t.candle_seen else 0.85)
                     votes[cur_w] = votes.get(cur_w, 0.0) + w_gain
                 best_w = max(votes, key=lambda k_v: votes[k_v])
 

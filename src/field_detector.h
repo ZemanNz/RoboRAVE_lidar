@@ -1062,11 +1062,82 @@ private:
             float maxW = longStart ? FD_MAX_LONG_MM : FD_MAX_SHORT_MM;
             float maxH = longStart ? FD_MAX_SHORT_MM : FD_MAX_LONG_MM;
             bool capped = false;
+
+            struct ClInfo { float ccu, ccv, uMin, uMax, vMin, vMax, qW; };
+            ClInfo ci[FD_MAX_CLUST];
+            int ciN = 0;
+            for (int i = 0; i < clustCount_ && ciN < FD_MAX_CLUST; ++i) {
+                const FDCluster& cl = clusters_[i];
+                if (cl.is_large) continue;
+                float xs[2] = {cl.min_x, cl.max_x};
+                float ys[2] = {cl.min_y, cl.max_y};
+                float uMn = 1e9f, uMx = -1e9f, vMn = 1e9f, vMx = -1e9f;
+                for (int a = 0; a < 2; ++a) {
+                    for (int b = 0; b < 2; ++b) {
+                        float u = xs[a] * uxx + ys[b] * uxy;
+                        float v = xs[a] * uyx + ys[b] * uyy;
+                        if (u < uMn) uMn = u;
+                        if (u > uMx) uMx = u;
+                        if (v < vMn) vMn = v;
+                        if (v > vMx) vMx = v;
+                    }
+                }
+                float bwc = uMx - uMn, bhc = vMx - vMn;
+                float sp = std::max(cl.span_mm, hypotf(bwc, bhc));
+                float qw = 1.0f;
+                if (sp >= 240.0f && sp <= 650.0f && std::min(bwc, bhc) >= 130.0f && cl.point_count >= 9) {
+                    qw = 5.0f; // L-roh / U-box (silná kotva pole)
+                } else if (sp >= 165.0f && sp <= 520.0f && cl.point_count >= 6) {
+                    qw = 2.8f; // 1-stěnová svíčka
+                }
+                ci[ciN++] = {cl.cx * uxx + cl.cy * uxy, cl.cx * uyx + cl.cy * uyy, uMn, uMx, vMn, vMx, qw};
+            }
+
             if (rawH > maxH) { yMax = yMin + maxH; capped = true; }
             if (rawW > maxW) {
-                if (fabsf(xLeft) <= fabsf(xRight) && wl >= wr * 0.7f) xMax = xMin + maxW;
-                else if (wr > wl * 0.7f) xMin = xMax - maxW;
-                else { xMin = std::max(xMin, -0.5f * maxW); xMax = xMin + maxW; }
+                float loXl = xMin, hiXl = xMax - maxW;
+                float candXl[3 + 2 * FD_MAX_CLUST];
+                int cN = 0;
+                candXl[cN++] = loXl;
+                candXl[cN++] = hiXl;
+                candXl[cN++] = std::max(loXl, std::min(hiXl, -0.5f * maxW));
+                const float padC = 170.0f;
+                for (int i = 0; i < ciN; ++i) {
+                    if (ci[i].qW >= 2.5f && ci[i].ccv >= yMin - 40.0f && ci[i].ccv <= yMax + 40.0f) {
+                        if (cN < 3 + 2 * FD_MAX_CLUST) candXl[cN++] = std::max(loXl, std::min(hiXl, ci[i].uMin - padC));
+                        if (cN < 3 + 2 * FD_MAX_CLUST) candXl[cN++] = std::max(loXl, std::min(hiXl, ci[i].uMax + padC - maxW));
+                    }
+                }
+                float bestXl = loXl, bestWsc = -1e12f;
+                for (int k = 0; k < cN; ++k) {
+                    float xl = candXl[k], xr = xl + maxW;
+                    float rxc = -xl;
+                    if (rxc < 40.0f || rxc > maxW - 40.0f) continue;
+                    float fullW[8], partW[8];
+                    int fn = 0, pn = 0;
+                    float clipPen = 0.0f;
+                    for (int i = 0; i < ciN; ++i) {
+                        if (ci[i].ccv < yMin + 30.0f || ci[i].ccv > yMax - 30.0f) continue;
+                        if (ci[i].uMin >= xl + 35.0f && ci[i].uMax <= xr - 35.0f &&
+                            ci[i].vMin >= yMin + 30.0f && ci[i].vMax <= yMax - 30.0f) {
+                            if (fn < 8) fullW[fn++] = ci[i].qW;
+                        } else if (ci[i].ccu >= xl + 50.0f && ci[i].ccu <= xr - 50.0f) {
+                            if (pn < 8) partW[pn++] = ci[i].qW;
+                            if (ci[i].qW >= 2.5f) clipPen += 420.0f;
+                        }
+                    }
+                    std::sort(fullW, fullW + fn, std::greater<float>());
+                    std::sort(partW, partW + pn, std::greater<float>());
+                    float wsc = -clipPen;
+                    for (int i = 0; i < std::min(fn, 4); ++i) wsc += fullW[i] * 900.0f;
+                    for (int i = 0; i < std::min(pn, 4); ++i) wsc += partW[i] * 260.0f;
+                    if (fabsf(xl - loXl) < 15.0f) wsc += (wl >= wr * 0.7f ? 120.0f : 40.0f);
+                    else if (fabsf(xl - hiXl) < 15.0f) wsc += (wr > wl * 0.7f ? 120.0f : 40.0f);
+                    wsc -= 0.12f * fabsf(rxc - 0.5f * maxW);
+                    if (wsc > bestWsc) { bestWsc = wsc; bestXl = xl; }
+                }
+                xMin = bestXl;
+                xMax = bestXl + maxW;
                 capped = true;
             }
             float wMm = xMax - xMin, hMm = yMax - yMin;
@@ -1074,15 +1145,25 @@ private:
             if (rx < 40.0f || rx > wMm - 40.0f || sy < 40.0f || sy > std::min(650.0f, hMm - 40.0f)) continue;
 
             int inObjs = 0;
-            for (int i = 0; i < clustCount_; ++i) {
-                if (clusters_[i].is_large) continue;
-                float fx = rx + clusters_[i].cx * uxx + clusters_[i].cy * uxy;
-                float fy = sy + clusters_[i].cx * uyx + clusters_[i].cy * uyy;
-                if (fx >= 50.0f && fx <= wMm - 50.0f && fy >= 50.0f && fy <= hMm - 50.0f) inObjs++;
+            float inQW[FD_MAX_CLUST];
+            int inQN = 0;
+            float clipPenAll = 0.0f;
+            for (int i = 0; i < ciN; ++i) {
+                if (ci[i].ccu >= xMin + 45.0f && ci[i].ccu <= xMax - 45.0f &&
+                    ci[i].ccv >= yMin + 45.0f && ci[i].ccv <= yMax - 45.0f) {
+                    inObjs++;
+                    bool fullIn = (ci[i].uMin >= xMin + 35.0f && ci[i].uMax <= xMax - 35.0f &&
+                                   ci[i].vMin >= yMin + 30.0f && ci[i].vMax <= yMax - 30.0f);
+                    inQW[inQN++] = fullIn ? ci[i].qW : (ci[i].qW * 0.45f);
+                    if (!fullIn && ci[i].qW >= 2.5f) clipPenAll += 260.0f;
+                }
             }
+            std::sort(inQW, inQW + inQN, std::greater<float>());
+            float inQSum = 0.0f;
+            for (int i = 0; i < std::min(inQN, 4); ++i) inQSum += inQW[i];
 
             float wSup = wb + wt + wl + wr;
-            float sc = wSup + sides * 700.0f + std::min(inObjs, 4) * 320.0f - fabsf(thetaDeg) * 6.0f;
+            float sc = wSup + sides * 700.0f + inQSum * 260.0f - clipPenAll - fabsf(thetaDeg) * 6.0f;
             if (sc > best.score) {
                 best.valid = true;
                 best.field_w_mm = wMm;

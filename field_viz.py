@@ -1595,24 +1595,90 @@ class FieldDetector:
                 continue
 
             # Automatické zastropování na max soutěžní rozměr 3.5 × 2.4 m!
-            # Menší pokoj zůstane přesně jak je; větší místnost se ořízne na max 3.5×2.4 m.
+            # Menší pokoj zůstane přesně jak je; větší místnost se ořízne na max 3.5×2.4 m,
+            # přičemž okno posuneme tak, aby přednostně zahrnulo čisté L/U a stěnové svíčky
+            # a nechalo venku případný bordel na kraji!
             long_start = (raw_w >= raw_h)
             max_w = MAX_COMP_LONG_MM if long_start else MAX_COMP_SHORT_MM
             max_h = MAX_COMP_SHORT_MM if long_start else MAX_COMP_LONG_MM
             capped = False
 
+            # Předpočítáme rotované boxy kompaktních shluků a jejich "kvalitu" (L/U > 1-stěna > sólo/bordel)
+            cl_info = []
+            for cl in compact:
+                corners_uv = [
+                    (px * ux_x + py * ux_y, px * uy_x + py * uy_y)
+                    for px in (cl.min_x, cl.max_x) for py in (cl.min_y, cl.max_y)
+                ]
+                cu_min = min(p[0] for p in corners_uv)
+                cu_max = max(p[0] for p in corners_uv)
+                cv_min = min(p[1] for p in corners_uv)
+                cv_max = max(p[1] for p in corners_uv)
+                ccu = cl.cx * ux_x + cl.cy * ux_y
+                ccv = cl.cx * uy_x + cl.cy * uy_y
+                bw_c, bh_c = cu_max - cu_min, cv_max - cv_min
+                span_c = max(cl.span_mm, math.hypot(bw_c, bh_c))
+                if 240.0 <= span_c <= 650.0 and min(bw_c, bh_c) >= 130.0 and cl.point_count >= 9:
+                    q_w = 5.0  # L-roh / U-box (silná kotva pole!)
+                elif 165.0 <= span_c <= 520.0 and cl.point_count >= 6:
+                    q_w = 2.8  # 1-stěnová svíčka
+                else:
+                    q_w = 1.0  # sólo svíčka nebo drobný bordel
+                cl_info.append((ccu, ccv, cu_min, cu_max, cv_min, cv_max, q_w))
+
             if raw_h > max_h:
                 y_max = y_min + max_h
                 capped = True
             if raw_w > max_w:
-                # Pokud je místnost širší než max_w, přicvakneme k bližší boční zdi nebo vycentrujeme kolem robota
-                if abs(x_left) <= abs(x_right) and wl >= wr * 0.7:
-                    x_max = x_min + max_w
-                elif wr > wl * 0.7:
-                    x_min = x_max - max_w
-                else:
-                    x_min = max(x_min, -0.5 * max_w)
-                    x_max = x_min + max_w
+                base_l, base_r = x_min, x_max
+                lo_xl = base_l
+                hi_xl = base_r - max_w
+                cand_xls = [lo_xl, hi_xl, max(lo_xl, min(hi_xl, -0.5 * max_w))]
+                pad_c = 170.0
+                for _, ccv, cu_min, cu_max, _, _, q_w in cl_info:
+                    if q_w >= 2.5 and y_min - 40.0 <= ccv <= y_max + 40.0:
+                        cand_xls.append(max(lo_xl, min(hi_xl, cu_min - pad_c)))
+                        cand_xls.append(max(lo_xl, min(hi_xl, cu_max + pad_c - max_w)))
+
+                # Dedup + výběr nejlepšího okna podle vážených svíček (L/U přednostně celé uvnitř!)
+                best_xl = lo_xl
+                best_wsc = -1e12
+                seen_xl: List[float] = []
+                for xl in cand_xls:
+                    if any(abs(xl - s) < 25.0 for s in seen_xl):
+                        continue
+                    seen_xl.append(xl)
+                    xr = xl + max_w
+                    rx_c = -xl
+                    if not (40.0 <= rx_c <= max_w - 40.0):
+                        continue
+                    full_ws: List[float] = []
+                    part_ws: List[float] = []
+                    clip_pen = 0.0
+                    for ccu, ccv, cu_min, cu_max, cv_min, cv_max, q_w in cl_info:
+                        if not (y_min + 30.0 <= ccv <= y_max - 30.0):
+                            continue
+                        if cu_min >= xl + 35.0 and cu_max <= xr - 35.0 and cv_min >= y_min + 30.0 and cv_max <= y_max - 30.0:
+                            full_ws.append(q_w)
+                        elif xl + 50.0 <= ccu <= xr - 50.0:
+                            part_ws.append(q_w)
+                            if q_w >= 2.5:
+                                clip_pen += 420.0
+                    full_ws.sort(reverse=True)
+                    part_ws.sort(reverse=True)
+                    wsc = sum(full_ws[:4]) * 900.0 + sum(part_ws[:4]) * 260.0 - clip_pen
+                    # Jemný tie-breaker: přicvaknutí ke silnější zdi a pozice robota blíž středu
+                    if abs(xl - lo_xl) < 15.0:
+                        wsc += (120.0 if wl >= wr * 0.7 else 40.0)
+                    elif abs(xl - hi_xl) < 15.0:
+                        wsc += (120.0 if wr > wl * 0.7 else 40.0)
+                    wsc -= 0.12 * abs(rx_c - 0.5 * max_w)
+                    if wsc > best_wsc:
+                        best_wsc = wsc
+                        best_xl = xl
+
+                x_min = best_xl
+                x_max = best_xl + max_w
                 capped = True
 
             w_mm, h_mm = x_max - x_min, y_max - y_min
@@ -1621,14 +1687,20 @@ class FieldDetector:
                 continue
 
             in_objs = 0
-            for cl in compact:
-                fx = rx + cl.cx * ux_x + cl.cy * ux_y
-                fy = sy + cl.cx * uy_x + cl.cy * uy_y
-                if 50.0 <= fx <= w_mm - 50.0 and 50.0 <= fy <= h_mm - 50.0:
+            in_q_ws: List[float] = []
+            clip_pen_all = 0.0
+            for ccu, ccv, cu_min, cu_max, cv_min, cv_max, q_w in cl_info:
+                if x_min + 45.0 <= ccu <= x_max - 45.0 and y_min + 45.0 <= ccv <= y_max - 45.0:
                     in_objs += 1
+                    full_in = (cu_min >= x_min + 35.0 and cu_max <= x_max - 35.0 and
+                               cv_min >= y_min + 30.0 and cv_max <= y_max - 30.0)
+                    in_q_ws.append(q_w if full_in else q_w * 0.45)
+                    if not full_in and q_w >= 2.5:
+                        clip_pen_all += 260.0
+            in_q_ws.sort(reverse=True)
 
             wall_support = wb + wt + wl + wr
-            score = wall_support + sides_found * 700.0 + min(in_objs, 4) * 320.0 - abs(theta_deg) * 6.0
+            score = wall_support + sides_found * 700.0 + sum(in_q_ws[:4]) * 260.0 - clip_pen_all - abs(theta_deg) * 6.0
 
             if score > best.score:
                 best = FieldFit(
