@@ -212,15 +212,15 @@ inline void turn_gyro(float target_global_angle, float speed = 20.0f, uint32_t t
 
     float continuous_target = start_angle + delta_angle;
 
-    // Limit 25 % kvůli úzké rozteči kol Cheesecaku (145.65 mm -> ~220 deg/s, bezpečně pod 250 deg/s!)
+    // Externí MPU-6050/6500 má rozsah ±2000 deg/s -> můžeme bezpečně otáčet až na 50 %
     float max_speed = std::abs(speed);
-    if (max_speed > 25.0f) {
-        max_speed = 25.0f;
+    if (max_speed > 50.0f) {
+        max_speed = 50.0f;
     }
 
     float min_speed = 4.5f;
     float ramp_up_deg = 20.0f;
-    float ramp_down_deg = 40.0f;
+    float ramp_down_deg = (max_speed > 30.0f) ? 48.0f : 40.0f;
     const float offset_deg = 2.5f;
 
     bool turn_left = (delta_angle < 0.0f);
@@ -337,10 +337,10 @@ inline void move_straight_gyro(float mm, float speed, float target_heading = glo
     man.motor(MOTOR_RIGHT_ID).setCurrentPosition(0);
     delay(20);
 
-    // Limit rychlosti 60 % pro rezervu obou motorů při PD regulaci
+    // Limit rychlosti 100 % (při >50 % PD regulace přibrzďuje rychlejší kolo)
     float abs_target_speed = std::abs(speed);
     if (abs_target_speed < 10.0f) abs_target_speed = 10.0f;
-    if (abs_target_speed > 60.0f) abs_target_speed = 60.0f;
+    if (abs_target_speed > 100.0f) abs_target_speed = 100.0f;
 
     float min_drive_speed = std::min(12.0f, abs_target_speed);
     float accel_distance_mm = std::min(200.0f, real_target_mm * 0.30f);

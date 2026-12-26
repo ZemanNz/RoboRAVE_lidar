@@ -123,7 +123,7 @@ static void testMetr() {
     gyroBlinkYellowWait(2000, 150);
     man.leds().green(true);
     gyroReset();
-    forward_gyro(1000.0f, 45.0f, 0.0f);
+    forward_gyro(1000.0f, 100.0f, 0.0f);
     man.leds().green(false);
     man.leds().yellow(true);
 }

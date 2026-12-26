@@ -38,9 +38,11 @@ constexpr float ROBOT_RADIUS_MM   = 110.0f;
 constexpr float START_EDGE_MM     = 150.0f;
 constexpr float CANDLE_CLEAR_MM   = 240.0f;   // větší odstup trasy od ostatních svíček (24 cm)
 constexpr float WALL_CLEAR_MM     = 175.0f;   // bezpečnější odstup trasy od stěny
-constexpr float TURN_SPEED_PCT    = 35.0f;    // rychlé otáčení (RBCX v aktuálním FW ořezává na 25 %)
-constexpr float DRIVE_SPEED_PCT   = 70.0f;    // vohulený přejezd po poli (RBCX v aktuálním FW ořezává na 60 %)
-constexpr float APPROACH_SPEED_PCT = 55.0f;   // rychlý finální dojezd s LiDAR korekcí
+constexpr float TURN_SPEED_PCT       = 45.0f; // svižné otáčení (RBCX strop 50 %; malé <25° jedou 28 %)
+constexpr float TURN_FINE_SPEED_PCT  = 28.0f; // jemné dotočení < 25°
+constexpr float DRIVE_SPEED_PCT      = 70.0f; // běžný přejezd po poli
+constexpr float LONG_DRIVE_SPEED_PCT = 95.0f; // dlouhý přejezd (> 500 mm)
+constexpr float APPROACH_SPEED_PCT   = 55.0f; // finální dojezd s LiDAR korekcí
 constexpr uint32_t EXTINGUISH_MS  = 2500;
 constexpr int   MAX_CANDLES       = 4;
 constexpr int   MAX_WALLS         = 8;
@@ -1568,7 +1570,7 @@ private:
             float turn = angleDiff(bearingDeg(_pose.x, _pose.y, _viaX, _viaY), _pose.h);
             _pose.h = norm360(_pose.h + turn);
             snprintf(_lastCmd, sizeof(_lastCmd), "OTOC %+.1f°", turn);
-            _pendingAction = {CMD_OTOC_O, turn, 0.0f, TURN_SPEED_PCT, false};
+            _pendingAction = {CMD_OTOC_O, turn, 0.0f, (fabsf(turn) < 25.0f) ? TURN_FINE_SPEED_PCT : TURN_SPEED_PCT, false};
             logf("[%d] OTOČENÍ k objízdnému bodu VIA o %+.1f° → úhel %.1f°.", _stepNo, turn, _pose.h);
             _state = State::DRIVE_TO_VIA;
             break;
@@ -1577,9 +1579,10 @@ private:
             float d = hypotf(_viaX - _pose.x, _viaY - _pose.y);
             _pose.x = _viaX; _pose.y = _viaY;
             _hasVia = false;
+            float spd = (d > 500.0f) ? LONG_DRIVE_SPEED_PCT : DRIVE_SPEED_PCT;
             snprintf(_lastCmd, sizeof(_lastCmd), "JED %.0f mm (real %.0f)", d, d * _scale);
-            _pendingAction = {CMD_JED_MM, 0.0f, d, DRIVE_SPEED_PCT, false};
-            logf("[%d] OBJÍŽĎKA %.0f mm (reálně %.0f mm) na bod VIA.", _stepNo, d, d * _scale);
+            _pendingAction = {CMD_JED_MM, 0.0f, d, spd, false};
+            logf("[%d] OBJÍŽĎKA %.0f mm (reálně %.0f mm, %.0f%%) na bod VIA.", _stepNo, d, d * _scale, spd);
             _state = State::TURN_TO_WP;
             break;
         }
@@ -1589,7 +1592,7 @@ private:
             float turn = angleDiff(bearingDeg(_pose.x, _pose.y, wx, wy), _pose.h);
             _pose.h = norm360(_pose.h + turn);
             snprintf(_lastCmd, sizeof(_lastCmd), "OTOC %+.1f°", turn);
-            _pendingAction = {CMD_OTOC_O, turn, 0.0f, TURN_SPEED_PCT, false};
+            _pendingAction = {CMD_OTOC_O, turn, 0.0f, (fabsf(turn) < 25.0f) ? TURN_FINE_SPEED_PCT : TURN_SPEED_PCT, false};
             logf("[%d] OTOČENÍ na nájezdový bod šipky o %+.1f° → úhel %.1f°.", _stepNo, turn, _pose.h);
             _state = State::DRIVE_TO_WP;
             break;
@@ -1599,9 +1602,10 @@ private:
             waypointFor(_target, wx, wy);
             float d = hypotf(wx - _pose.x, wy - _pose.y);
             _pose.x = wx; _pose.y = wy;
+            float spd = (d > 500.0f) ? LONG_DRIVE_SPEED_PCT : DRIVE_SPEED_PCT;
             snprintf(_lastCmd, sizeof(_lastCmd), "JED %.0f mm (real %.0f)", d, d * _scale);
-            _pendingAction = {CMD_JED_MM, 0.0f, d, DRIVE_SPEED_PCT, false};
-            logf("[%d] JÍZDA %.0f mm (reálně %.0f mm) na šipku (38 cm).", _stepNo, d, d * _scale);
+            _pendingAction = {CMD_JED_MM, 0.0f, d, spd, false};
+            logf("[%d] JÍZDA %.0f mm (reálně %.0f mm, %.0f%%) na šipku (38 cm).", _stepNo, d, d * _scale, spd);
             _state = State::TURN_TO_CANDLE;
             break;
         }
@@ -1610,7 +1614,7 @@ private:
             float turn = angleDiff(bearingDeg(_pose.x, _pose.y, c.x, c.y), _pose.h);
             _pose.h = norm360(_pose.h + turn);
             snprintf(_lastCmd, sizeof(_lastCmd), "OTOC %+.1f°", turn);
-            _pendingAction = {CMD_OTOC_O, turn, 0.0f, TURN_SPEED_PCT, false};
+            _pendingAction = {CMD_OTOC_O, turn, 0.0f, (fabsf(turn) < 25.0f) ? TURN_FINE_SPEED_PCT : TURN_SPEED_PCT, false};
             logf("[%d] NATOČENÍ po šipce na svíčku #%d o %+.1f°.", _stepNo, c.id, turn);
             _state = State::APPROACH_CANDLE;
             break;
