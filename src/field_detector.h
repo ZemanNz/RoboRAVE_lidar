@@ -1097,18 +1097,33 @@ private:
             if (rawW > maxW) {
                 const float fullM = wallMarginMm + 25.0f; // 165 mm proti uříznutí stěny svíčky!
                 float loXl = xMin, hiXl = xMax - maxW;
-                float candXl[3 + 2 * FD_MAX_CLUST];
+                float midWallsXl = 0.5f * (loXl + hiXl);
+                float candXl[6 + 2 * FD_MAX_CLUST];
                 int cN = 0;
                 candXl[cN++] = loXl;
                 candXl[cN++] = hiXl;
+                candXl[cN++] = midWallsXl;
                 candXl[cN++] = std::max(loXl, std::min(hiXl, -0.5f * maxW));
                 const float padC = 170.0f;
+                float wUMin = 1e9f, wUMax = -1e9f;
+                float aUMin = 1e9f, aUMax = -1e9f;
                 for (int i = 0; i < ciN; ++i) {
+                    if (ci[i].ccv >= yMin + 30.0f && ci[i].ccv <= yMax - 30.0f) {
+                        if (ci[i].uMin < aUMin) aUMin = ci[i].uMin;
+                        if (ci[i].uMax > aUMax) aUMax = ci[i].uMax;
+                    }
                     if (ci[i].qW >= 2.5f && ci[i].ccv >= yMin - 40.0f && ci[i].ccv <= yMax + 40.0f) {
-                        if (cN < 3 + 2 * FD_MAX_CLUST) candXl[cN++] = std::max(loXl, std::min(hiXl, ci[i].uMin - padC));
-                        if (cN < 3 + 2 * FD_MAX_CLUST) candXl[cN++] = std::max(loXl, std::min(hiXl, ci[i].uMax + padC - maxW));
+                        if (cN < 6 + 2 * FD_MAX_CLUST) candXl[cN++] = std::max(loXl, std::min(hiXl, ci[i].uMin - padC));
+                        if (cN < 6 + 2 * FD_MAX_CLUST) candXl[cN++] = std::max(loXl, std::min(hiXl, ci[i].uMax + padC - maxW));
+                        if (ci[i].uMin < wUMin) wUMin = ci[i].uMin;
+                        if (ci[i].uMax > wUMax) wUMax = ci[i].uMax;
                     }
                 }
+                if (wUMax > wUMin && cN < 6 + 2 * FD_MAX_CLUST)
+                    candXl[cN++] = std::max(loXl, std::min(hiXl, 0.5f * (wUMin + wUMax) - 0.5f * maxW));
+                if (aUMax > aUMin && cN < 6 + 2 * FD_MAX_CLUST)
+                    candXl[cN++] = std::max(loXl, std::min(hiXl, 0.5f * (aUMin + aUMax) - 0.5f * maxW));
+
                 auto sortDesc = [](float* a, int n) {
                     for (int i = 1; i < n; ++i) {
                         float key = a[i];
@@ -1117,7 +1132,7 @@ private:
                         a[j + 1] = key;
                     }
                 };
-                float bestXl = loXl, bestWsc = -1e12f;
+                float bestXl = midWallsXl, bestWsc = -1e12f;
                 for (int k = 0; k < cN; ++k) {
                     float xl = candXl[k], xr = xl + maxW;
                     float rxc = -xl;
@@ -1125,7 +1140,8 @@ private:
                     float fullW[8], partW[8];
                     int fn = 0, pn = 0;
                     float clipPen = 0.0f;
-                    float minClr = 450.0f;
+                    float minClr = 1e9f;
+                    float incUMin = 1e9f, incUMax = -1e9f;
                     for (int i = 0; i < ciN; ++i) {
                         if (ci[i].ccv < yMin + 30.0f || ci[i].ccv > yMax - 30.0f) continue;
                         if (ci[i].uMin >= xl + fullM && ci[i].uMax <= xr - fullM &&
@@ -1133,6 +1149,8 @@ private:
                             if (fn < 8) fullW[fn++] = ci[i].qW;
                             float cc = std::min(ci[i].uMin - xl, xr - ci[i].uMax);
                             if (cc < minClr) minClr = cc;
+                            if (ci[i].uMin < incUMin) incUMin = ci[i].uMin;
+                            if (ci[i].uMax > incUMax) incUMax = ci[i].uMax;
                         } else if (ci[i].ccu >= xl + 50.0f && ci[i].ccu <= xr - 50.0f) {
                             if (pn < 8) partW[pn++] = ci[i].qW;
                             clipPen += (ci[i].qW >= 2.5f) ? 520.0f : 120.0f;
@@ -1140,12 +1158,13 @@ private:
                     }
                     sortDesc(fullW, fn);
                     sortDesc(partW, pn);
-                    float wsc = (fn > 0 ? (std::min(minClr, 450.0f) * 2.2f) : 0.0f) - clipPen;
+                    float clrBonus = (fn > 0 ? (std::min(minClr, 600.0f) * 1.8f) : 0.0f);
+                    float candMidPen = (fn > 0 ? (0.35f * fabsf(0.5f * (incUMin + incUMax) - 0.5f * (xl + xr))) : 0.0f);
+                    float wallMidPen = 0.18f * fabsf(xl - midWallsXl);
+                    float robMidPen = 0.10f * fabsf(rxc - 0.5f * maxW);
+                    float wsc = clrBonus - clipPen - candMidPen - wallMidPen - robMidPen;
                     for (int i = 0; i < std::min(fn, 4); ++i) wsc += fullW[i] * 900.0f;
                     for (int i = 0; i < std::min(pn, 4); ++i) wsc += partW[i] * 260.0f;
-                    if (fabsf(xl - loXl) < 15.0f) wsc += (wl >= wr * 0.7f ? 90.0f : 30.0f);
-                    else if (fabsf(xl - hiXl) < 15.0f) wsc += (wr > wl * 0.7f ? 90.0f : 30.0f);
-                    wsc -= 0.12f * fabsf(rxc - 0.5f * maxW);
                     if (wsc > bestWsc) { bestWsc = wsc; bestXl = xl; }
                 }
                 xMin = bestXl;

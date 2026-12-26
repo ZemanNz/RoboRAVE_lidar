@@ -1634,16 +1634,29 @@ class FieldDetector:
                 base_l, base_r = x_min, x_max
                 lo_xl = base_l
                 hi_xl = base_r - max_w
-                cand_xls = [lo_xl, hi_xl, max(lo_xl, min(hi_xl, -0.5 * max_w))]
+                mid_walls_xl = 0.5 * (lo_xl + hi_xl)
+                cand_xls = [lo_xl, hi_xl, mid_walls_xl, max(lo_xl, min(hi_xl, -0.5 * max_w))]
                 pad_c = 170.0
+                w_umin, w_umax = 1e9, -1e9
                 for _, ccv, cu_min, cu_max, _, _, q_w in cl_info:
                     if q_w >= 2.5 and y_min - 40.0 <= ccv <= y_max + 40.0:
                         cand_xls.append(max(lo_xl, min(hi_xl, cu_min - pad_c)))
                         cand_xls.append(max(lo_xl, min(hi_xl, cu_max + pad_c - max_w)))
+                        w_umin = min(w_umin, cu_min)
+                        w_umax = max(w_umax, cu_max)
+                # Přidej přesně vycentrované okno mezi zjištěnými stěnovými/L svíčkami (i jemně kolem všech svíček)
+                if w_umax > w_umin:
+                    cand_xls.append(max(lo_xl, min(hi_xl, 0.5 * (w_umin + w_umax) - 0.5 * max_w)))
+                all_in_y = [(cu_min, cu_max) for _, ccv, cu_min, cu_max, _, _, _ in cl_info
+                            if y_min + 30.0 <= ccv <= y_max - 30.0]
+                if all_in_y:
+                    au_min = min(a[0] for a in all_in_y)
+                    au_max = max(a[1] for a in all_in_y)
+                    cand_xls.append(max(lo_xl, min(hi_xl, 0.5 * (au_min + au_max) - 0.5 * max_w)))
 
-                # Dedup + výběr nejlepšího okna podle vážených svíček (s plným odstupem FIELD_WALL_MARGIN_MM!)
+                # Dedup + výběr nejlepšího okna: L/stěnové svíčky celé uvnitř + maximálně vyvážené okraje (uprostřed!)
                 full_m = FIELD_WALL_MARGIN_MM + 25.0  # 165 mm, aby stěna svíčky neskončila v ořezové zóně zdi!
-                best_xl = lo_xl
+                best_xl = mid_walls_xl
                 best_wsc = -1e12
                 seen_xl: List[float] = []
                 for xl in cand_xls:
@@ -1657,7 +1670,8 @@ class FieldDetector:
                     full_ws: List[float] = []
                     part_ws: List[float] = []
                     clip_pen = 0.0
-                    min_lr_clear = 450.0
+                    min_lr_clear = 1e9
+                    inc_umin, inc_umax = 1e9, -1e9
                     for ccu, ccv, cu_min, cu_max, cv_min, cv_max, q_w in cl_info:
                         if not (y_min + 30.0 <= ccv <= y_max - 30.0):
                             continue
@@ -1666,22 +1680,20 @@ class FieldDetector:
                             c_clr = min(cu_min - xl, xr - cu_max)
                             if c_clr < min_lr_clear:
                                 min_lr_clear = c_clr
+                            inc_umin = min(inc_umin, cu_min)
+                            inc_umax = max(inc_umax, cu_max)
                         elif xl + 50.0 <= ccu <= xr - 50.0:
                             part_ws.append(q_w)
-                            if q_w >= 2.5:
-                                clip_pen += 520.0
-                            else:
-                                clip_pen += 120.0
+                            clip_pen += (520.0 if q_w >= 2.5 else 120.0)
                     full_ws.sort(reverse=True)
                     part_ws.sort(reverse=True)
-                    clr_bonus = (min(min_lr_clear, 450.0) * 2.2) if full_ws else 0.0
-                    wsc = sum(full_ws[:4]) * 900.0 + sum(part_ws[:4]) * 260.0 + clr_bonus - clip_pen
-                    # Jemný tie-breaker: přicvaknutí ke silnější zdi a pozice robota blíž středu
-                    if abs(xl - lo_xl) < 15.0:
-                        wsc += (90.0 if wl >= wr * 0.7 else 30.0)
-                    elif abs(xl - hi_xl) < 15.0:
-                        wsc += (90.0 if wr > wl * 0.7 else 30.0)
-                    wsc -= 0.12 * abs(rx_c - 0.5 * max_w)
+                    clr_bonus = (min(min_lr_clear, 600.0) * 1.8) if full_ws else 0.0
+                    # Preferuj vycentrovanou polohu mezi zahrnutými svíčkami i mezi zdmi (bez lepení na kraj!)
+                    cand_mid_pen = (0.35 * abs(0.5 * (inc_umin + inc_umax) - 0.5 * (xl + xr))) if full_ws else 0.0
+                    wall_mid_pen = 0.18 * abs(xl - mid_walls_xl)
+                    rob_mid_pen = 0.10 * abs(rx_c - 0.5 * max_w)
+                    wsc = (sum(full_ws[:4]) * 900.0 + sum(part_ws[:4]) * 260.0 + clr_bonus
+                           - clip_pen - cand_mid_pen - wall_mid_pen - rob_mid_pen)
                     if wsc > best_wsc:
                         best_wsc = wsc
                         best_xl = xl
